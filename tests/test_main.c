@@ -1,6 +1,7 @@
 #include <stdio.h>
 #include <math.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "vr/vr_fs.h"
 #include "vr/vr_input.h"
@@ -96,6 +97,43 @@ static void test_time(void)
     CHECK(vr_time_us() >= t0 + 2000);
 }
 
+/* Out-of-range levels (e.g. a value from outside the enum) must not index
+ * past the level-name table; they should fall back to a safe label. */
+static void test_log_bounds(void)
+{
+    char buf[256];
+    FILE *tmp = tmpfile();
+    int saved_fd;
+    long n;
+
+    if (!tmp)
+        return;
+    fflush(stderr);
+    saved_fd = dup(fileno(stderr));
+    if (saved_fd < 0) {
+        fclose(tmp);
+        return;
+    }
+    dup2(fileno(tmp), fileno(stderr));
+
+    vr_log((vr_log_level)99, "out of range %d", 1);
+    vr_log(VR_LOG_ERROR, "in range %d", 2);
+
+    fflush(stderr);
+    dup2(saved_fd, fileno(stderr));
+    close(saved_fd);
+
+    rewind(tmp);
+    n = (long)fread(buf, 1, sizeof(buf) - 1, tmp);
+    fclose(tmp);
+    if (n < 0)
+        n = 0;
+    buf[n] = '\0';
+
+    CHECK(strstr(buf, "UNKNOWN") != NULL);
+    CHECK(strstr(buf, "ERROR") != NULL);
+}
+
 static void test_deadzone(void)
 {
     const float inputs[][2] = {
@@ -147,6 +185,7 @@ int main(int argc, char **argv)
     test_fs_edge_cases();
     test_time();
     test_deadzone();
+    test_log_bounds();
     test_input();
     vr_platform_shutdown();
 

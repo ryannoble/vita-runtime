@@ -52,9 +52,10 @@ void vr_sleep_us(uint64_t us)
 void vr_log(vr_log_level level, const char *fmt, ...)
 {
     static const char *names[] = { "DEBUG", "INFO", "WARN", "ERROR" };
+    const char *name = (level >= VR_LOG_DEBUG && level <= VR_LOG_ERROR) ? names[level] : "UNKNOWN";
     va_list args;
 
-    fprintf(stderr, "[%s] %s: ", g_app_name, names[level]);
+    fprintf(stderr, "[%s] %s: ", g_app_name, name);
     va_start(args, fmt);
     vfprintf(stderr, fmt, args);
     va_end(args);
