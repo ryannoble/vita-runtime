@@ -3,6 +3,7 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 
 #include "vr/vr_fs.h"
@@ -17,6 +18,7 @@ vr_result vr_file_open(const char *path, vr_file **out)
     char full[VR_MAX_PATH];
     vr_file *file;
     FILE *fp;
+    struct stat st;
     int n;
 
     if (!out || !vr__path_is_safe(path))
@@ -28,6 +30,10 @@ vr_result vr_file_open(const char *path, vr_file **out)
     fp = fopen(full, "rb");
     if (!fp)
         return VR_ERR_NOT_FOUND;
+    if (fstat(fileno(fp), &st) != 0 || !S_ISREG(st.st_mode)) {
+        fclose(fp);
+        return VR_ERR_NOT_FOUND;
+    }
     file = malloc(sizeof(*file));
     if (!file) {
         fclose(fp);

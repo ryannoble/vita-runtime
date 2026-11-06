@@ -56,6 +56,34 @@ static void test_file_read(void)
     CHECK(vr_file_open("../hello.txt", &file) == VR_ERR_INVALID_ARG);
 }
 
+static void test_nested_path_read(void)
+{
+    vr_file *file = NULL;
+    char buf[32] = { 0 };
+    size_t n = 0;
+
+    CHECK(vr_file_open("subdir/nested.txt", &file) == VR_OK);
+    if (!file)
+        return;
+    CHECK(vr_file_size(file) == 12);
+    CHECK(vr_file_read(file, buf, sizeof(buf), &n) == VR_OK);
+    CHECK(n == 12);
+    CHECK(memcmp(buf, "nested file\n", 12) == 0);
+    vr_file_close(file);
+}
+
+/* vr_fs is a read-only *file* API: opening a directory must fail rather
+ * than silently succeed with meaningless size/read results. */
+static void test_directory_open_rejected(void)
+{
+    vr_file *file = NULL;
+
+    CHECK(vr_file_open("subdir", &file) == VR_ERR_NOT_FOUND);
+    CHECK(file == NULL);
+    CHECK(vr_file_open(".", &file) == VR_ERR_NOT_FOUND);
+    CHECK(file == NULL);
+}
+
 static void test_fs_edge_cases(void)
 {
     vr_file *file = NULL;
@@ -183,6 +211,8 @@ int main(int argc, char **argv)
     test_path_safety();
     test_file_read();
     test_fs_edge_cases();
+    test_nested_path_read();
+    test_directory_open_rejected();
     test_time();
     test_deadzone();
     test_log_bounds();
