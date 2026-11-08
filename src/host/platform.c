@@ -8,9 +8,9 @@
 #include "vr/vr_platform.h"
 #include "../internal.h"
 
-static uint64_t    g_start_us;
-static const char *g_app_name = "vita-runtime";
-static char        g_data_root[VR_MAX_PATH] = ".";
+static uint64_t g_start_us;
+static char     g_app_name[VR_MAX_PATH] = "vita-runtime";
+static char     g_data_root[VR_MAX_PATH] = ".";
 
 static uint64_t now_us(void)
 {
@@ -21,8 +21,12 @@ static uint64_t now_us(void)
 
 vr_result vr_platform_init(const vr_platform_desc *desc)
 {
-    if (desc && desc->app_name)
-        g_app_name = desc->app_name;
+    if (desc && desc->app_name) {
+        size_t len = strlen(desc->app_name);
+        if (len == 0 || len >= sizeof(g_app_name))
+            return VR_ERR_INVALID_ARG;
+        memcpy(g_app_name, desc->app_name, len + 1);
+    }
     if (desc && desc->data_root) {
         size_t len = strlen(desc->data_root);
         if (len == 0 || len >= sizeof(g_data_root))

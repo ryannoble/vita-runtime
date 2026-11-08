@@ -135,6 +135,52 @@ static void test_time(void)
     CHECK(vr_time_us() >= t0 + 2000);
 }
 
+/* vr_platform_desc.app_name must be copied by vr_platform_init rather than
+ * referenced: a caller may build it in a short-lived buffer (e.g. a
+ * formatted per-run name) that it reuses or invalidates right after the
+ * call returns. */
+static void test_app_name_is_copied(void)
+{
+    char name[32];
+    vr_platform_desc temp_desc;
+    vr_platform_desc restore_desc = { "vr_tests", NULL };
+    char buf[256];
+    FILE *tmp;
+    int saved_fd;
+    long n;
+
+    snprintf(name, sizeof(name), "temp-name");
+    temp_desc.app_name = name;
+    temp_desc.data_root = "tests/data";
+    CHECK(vr_platform_init(&temp_desc) == VR_OK);
+    memset(name, 'X', sizeof(name)); /* invalidate the source buffer */
+
+    tmp = tmpfile();
+    if (tmp) {
+        fflush(stderr);
+        saved_fd = dup(fileno(stderr));
+        if (saved_fd >= 0) {
+            dup2(fileno(tmp), fileno(stderr));
+            vr_log(VR_LOG_INFO, "probe");
+            fflush(stderr);
+            dup2(saved_fd, fileno(stderr));
+            close(saved_fd);
+
+            rewind(tmp);
+            n = (long)fread(buf, 1, sizeof(buf) - 1, tmp);
+            if (n < 0)
+                n = 0;
+            buf[n] = '\0';
+
+            CHECK(strstr(buf, "temp-name") != NULL);
+            CHECK(strstr(buf, "XXXX") == NULL);
+        }
+        fclose(tmp);
+    }
+
+    vr_platform_init(&restore_desc);
+}
+
 /* Out-of-range levels (e.g. a value from outside the enum) must not index
  * past the level-name table; they should fall back to a safe label. */
 static void test_log_bounds(void)
@@ -226,6 +272,7 @@ int main(int argc, char **argv)
     test_symlink_escape_rejected();
     test_time();
     test_deadzone();
+    test_app_name_is_copied();
     test_log_bounds();
     test_input();
     vr_platform_shutdown();
