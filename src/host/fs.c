@@ -1,8 +1,10 @@
 #define _FILE_OFFSET_BITS 64
 #define _POSIX_C_SOURCE 200809L
 
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 
@@ -13,9 +15,23 @@ struct vr_file {
     FILE *fp;
 };
 
+/* Confirms resolved_path (already realpath()-resolved) is real_root itself
+ * or a descendant of it, rejecting a symlink inside the root that points
+ * outside it. */
+static int vr__path_within_root(const char *resolved_path, const char *real_root)
+{
+    size_t root_len = strlen(real_root);
+
+    if (strncmp(resolved_path, real_root, root_len) != 0)
+        return 0;
+    return resolved_path[root_len] == '\0' || resolved_path[root_len] == '/';
+}
+
 vr_result vr_file_open(const char *path, vr_file **out)
 {
     char full[VR_MAX_PATH];
+    char real_path[PATH_MAX];
+    char real_root[PATH_MAX];
     vr_file *file;
     FILE *fp;
     struct stat st;
@@ -33,6 +49,14 @@ vr_result vr_file_open(const char *path, vr_file **out)
     if (fstat(fileno(fp), &st) != 0 || !S_ISREG(st.st_mode)) {
         fclose(fp);
         return VR_ERR_NOT_FOUND;
+    }
+    if (!realpath(full, real_path) || !realpath(vr__data_root(), real_root)) {
+        fclose(fp);
+        return VR_ERR_NOT_FOUND;
+    }
+    if (!vr__path_within_root(real_path, real_root)) {
+        fclose(fp);
+        return VR_ERR_INVALID_ARG;
     }
     file = malloc(sizeof(*file));
     if (!file) {

@@ -84,6 +84,16 @@ static void test_directory_open_rejected(void)
     CHECK(file == NULL);
 }
 
+/* A path with no ".." components can still escape the data root if it is,
+ * or passes through, a symlink that points outside it. */
+static void test_symlink_escape_rejected(void)
+{
+    vr_file *file = NULL;
+
+    CHECK(vr_file_open("escape_link", &file) == VR_ERR_INVALID_ARG);
+    CHECK(file == NULL);
+}
+
 static void test_fs_edge_cases(void)
 {
     vr_file *file = NULL;
@@ -213,6 +223,7 @@ int main(int argc, char **argv)
     test_fs_edge_cases();
     test_nested_path_read();
     test_directory_open_rejected();
+    test_symlink_escape_rejected();
     test_time();
     test_deadzone();
     test_log_bounds();
