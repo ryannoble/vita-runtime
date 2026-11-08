@@ -57,6 +57,11 @@ jobs:
 
   sanitizers:
     runs-on: ubuntu-latest
+    env:
+      # Off by default in ASan (extra runtime cost); it is what would have
+      # caught a dangling-pointer-into-a-stack-buffer bug like the one
+      # fixed for vr_platform_desc.app_name in 3c39a4c.
+      ASAN_OPTIONS: detect_stack_use_after_return=1
     steps:
       - uses: actions/checkout@v4
       - name: Configure
