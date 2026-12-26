@@ -86,6 +86,14 @@ void vr_voice_set_pan(vr_voice voice, float pan);
 void vr_voice_set_pitch(vr_voice voice, float pitch);
 int  vr_voice_is_playing(vr_voice voice); /* nonzero while active (paused counts) */
 
+/* Returns the voice's current integer source frame position, or 0 if invalid,
+ * stopped, or finished. Works for both static sounds and streams, and while paused. */
+uint64_t  vr_voice_get_position_frames(vr_voice voice);
+/* Seeks an active static-sound voice to an exact source frame (clearing any
+ * fractional sub-frame offset). Returns VR_ERR_INVALID_ARG if invalid/inactive
+ * or out of range, and VR_ERR_UNSUPPORTED for stream voices. */
+vr_result vr_voice_set_position_frames(vr_voice voice, uint64_t frame);
+
 #ifdef __cplusplus
 }
 #endif

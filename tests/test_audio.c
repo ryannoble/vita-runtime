@@ -139,6 +139,79 @@ static void test_stream(void)
     CHECK(!vr_voice_is_playing(v));
 }
 
+static void test_voice_position(void)
+{
+    int16_t ramp[100];
+    vr_sound_desc d = { 1, 48000, 100, ramp };
+    vr_sound *s = NULL;
+    vr_voice v, sv;
+    ramp_stream rs = { 0, 10000 };
+    vr_stream_desc sd = { 2, 48000, ramp_fill, &rs };
+    int i;
+
+    for (i = 0; i < 100; i++)
+        ramp[i] = (int16_t)(i * 100);
+
+    vr_audio_shutdown();
+    CHECK(vr_audio_init(NULL) == VR_OK);
+    vr_audio_set_master_volume(1.0f);
+
+    /* Invalid voice handles. */
+    CHECK(vr_voice_get_position_frames(0) == 0);
+    CHECK(vr_voice_set_position_frames(0, 5) == VR_ERR_INVALID_ARG);
+
+    CHECK(vr_sound_create(&d, &s) == VR_OK);
+    v = vr_audio_play(s, NULL);
+    CHECK(v != 0);
+    vr_voice_stop(v);
+    CHECK(vr_voice_get_position_frames(v) == 0);
+    CHECK(vr_voice_set_position_frames(v, 5) == VR_ERR_INVALID_ARG);
+
+    /* Static sound: initial position, advancing, and pause stability. */
+    v = vr_audio_play(s, NULL);
+    CHECK(v != 0);
+    CHECK(vr_voice_get_position_frames(v) == 0);
+    vr_audio_render(g_out, 20);
+    CHECK(vr_voice_get_position_frames(v) == 20);
+
+    vr_voice_set_paused(v, 1);
+    vr_audio_render(g_out, 15);
+    CHECK(vr_voice_get_position_frames(v) == 20);
+    vr_voice_set_paused(v, 0);
+
+    /* Seek forward. */
+    CHECK(vr_voice_set_position_frames(v, 60) == VR_OK);
+    CHECK(vr_voice_get_position_frames(v) == 60);
+    vr_audio_render(g_out, 1);
+    CHECK(g_out[0] == (int16_t)(60 * 100) && g_out[1] == (int16_t)(60 * 100));
+
+    /* Seek backward. */
+    CHECK(vr_voice_set_position_frames(v, 10) == VR_OK);
+    CHECK(vr_voice_get_position_frames(v) == 10);
+    vr_audio_render(g_out, 1);
+    CHECK(g_out[0] == (int16_t)(10 * 100) && g_out[1] == (int16_t)(10 * 100));
+    CHECK(vr_voice_get_position_frames(v) == 11);
+
+    /* Out-of-range seeks leave the position untouched. */
+    CHECK(vr_voice_set_position_frames(v, 100) == VR_ERR_INVALID_ARG);
+    CHECK(vr_voice_get_position_frames(v) == 11);
+    CHECK(vr_voice_set_position_frames(v, UINT64_MAX) == VR_ERR_INVALID_ARG);
+    CHECK(vr_voice_get_position_frames(v) == 11);
+
+    vr_voice_stop(v);
+    vr_sound_destroy(s);
+
+    /* Streams: position tracks frames consumed; seeking is unsupported. */
+    sv = vr_audio_play_stream(&sd, NULL);
+    CHECK(sv != 0);
+    CHECK(vr_voice_get_position_frames(sv) == 0);
+    vr_audio_render(g_out, 500);
+    CHECK(vr_voice_get_position_frames(sv) > 0);
+    CHECK(vr_voice_get_position_frames(sv) == 500);
+    CHECK(vr_voice_set_position_frames(sv, 0) == VR_ERR_UNSUPPORTED);
+    vr_voice_stop(sv);
+}
+
 static void test_voice_limit(void)
 {
     vr_audio_desc desc = { 48000, 2 };
@@ -255,6 +328,7 @@ int main(void)
     test_basic_mix();
     test_resample_and_clip();
     test_stream();
+    test_voice_position();
     test_voice_limit();
     test_wav();
     vr_audio_shutdown();
