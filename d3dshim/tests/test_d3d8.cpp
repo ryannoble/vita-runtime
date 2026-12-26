@@ -297,6 +297,114 @@ static void test_scaled_world_lighting(IDirect3DDevice8 *dev)
     CHECK(dev->LightEnable(0xFFFFFFFFu, TRUE) == D3DERR_INVALIDCALL);
 }
 
+static void test_adapter_info(IDirect3D8 *d3d)
+{
+    D3DADAPTER_IDENTIFIER8 id;
+    D3DDISPLAYMODE mode;
+    static const struct {
+        UINT      width, height;
+        D3DFORMAT format;
+    } kExpected[8] = {
+        { 960, 544, D3DFMT_X8R8G8B8 },   { 960, 544, D3DFMT_R5G6B5 },
+        { 640, 480, D3DFMT_X8R8G8B8 },   { 640, 480, D3DFMT_R5G6B5 },
+        { 800, 600, D3DFMT_X8R8G8B8 },   { 800, 600, D3DFMT_R5G6B5 },
+        { 1024, 768, D3DFMT_X8R8G8B8 },  { 1024, 768, D3DFMT_R5G6B5 },
+    };
+
+    CHECK(d3d->GetAdapterIdentifier(D3DADAPTER_DEFAULT, 0, &id) == D3D_OK);
+    CHECK(id.Driver[0] != '\0' && id.Description[0] != '\0');
+    CHECK(d3d->GetAdapterIdentifier(1, 0, &id) == D3DERR_INVALIDCALL);
+    CHECK(d3d->GetAdapterIdentifier(D3DADAPTER_DEFAULT, 0, NULL) == D3DERR_INVALIDCALL);
+
+    CHECK(d3d->GetAdapterModeCount(D3DADAPTER_DEFAULT) == 8);
+    CHECK(d3d->GetAdapterModeCount(1) == 0);
+
+    for (UINT i = 0; i < 8; i++) {
+        CHECK(d3d->EnumAdapterModes(D3DADAPTER_DEFAULT, i, &mode) == D3D_OK);
+        CHECK(mode.Width == kExpected[i].width && mode.Height == kExpected[i].height &&
+              mode.Format == kExpected[i].format && mode.RefreshRate == 60);
+    }
+    CHECK(d3d->EnumAdapterModes(1, 0, &mode) == D3DERR_INVALIDCALL);
+    CHECK(d3d->EnumAdapterModes(D3DADAPTER_DEFAULT, 8, &mode) == D3DERR_INVALIDCALL);
+    CHECK(d3d->EnumAdapterModes(D3DADAPTER_DEFAULT, 0, NULL) == D3DERR_INVALIDCALL);
+
+    CHECK(d3d->GetAdapterMonitor(D3DADAPTER_DEFAULT) != NULL);
+    CHECK(d3d->GetAdapterMonitor(1) == NULL);
+}
+
+static void test_device_type_checks(IDirect3D8 *d3d)
+{
+    CHECK(d3d->CheckDeviceType(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, D3DFMT_X8R8G8B8, D3DFMT_X8R8G8B8,
+                               TRUE) == D3D_OK);
+    CHECK(d3d->CheckDeviceType(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, D3DFMT_R5G6B5, D3DFMT_R5G6B5,
+                               FALSE) == D3D_OK);
+    CHECK(d3d->CheckDeviceType(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, D3DFMT_X8R8G8B8, D3DFMT_A8R8G8B8,
+                               TRUE) == D3DERR_NOTAVAILABLE);
+    CHECK(d3d->CheckDeviceType(D3DADAPTER_DEFAULT, D3DDEVTYPE_REF, D3DFMT_X8R8G8B8, D3DFMT_X8R8G8B8,
+                               TRUE) == D3DERR_NOTAVAILABLE);
+    CHECK(d3d->CheckDeviceType(1, D3DDEVTYPE_HAL, D3DFMT_X8R8G8B8, D3DFMT_X8R8G8B8, TRUE) ==
+          D3DERR_INVALIDCALL);
+
+    CHECK(d3d->CheckDepthStencilMatch(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, D3DFMT_X8R8G8B8,
+                                      D3DFMT_X8R8G8B8, D3DFMT_D16) == D3D_OK);
+    CHECK(d3d->CheckDepthStencilMatch(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, D3DFMT_X8R8G8B8,
+                                      D3DFMT_X8R8G8B8, D3DFMT_D24S8) == D3D_OK);
+    CHECK(d3d->CheckDepthStencilMatch(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, D3DFMT_X8R8G8B8,
+                                      D3DFMT_X8R8G8B8, D3DFMT_D24X8) == D3D_OK);
+    CHECK(d3d->CheckDepthStencilMatch(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, D3DFMT_X8R8G8B8,
+                                      D3DFMT_X8R8G8B8, D3DFMT_D15S1) == D3DERR_NOTAVAILABLE);
+    CHECK(d3d->CheckDepthStencilMatch(1, D3DDEVTYPE_HAL, D3DFMT_X8R8G8B8, D3DFMT_X8R8G8B8,
+                                      D3DFMT_D16) == D3DERR_INVALIDCALL);
+
+    CHECK(d3d->CheckDeviceMultiSampleType(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, D3DFMT_X8R8G8B8, FALSE,
+                                          D3DMULTISAMPLE_NONE) == D3D_OK);
+    CHECK(d3d->CheckDeviceMultiSampleType(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, D3DFMT_X8R8G8B8, FALSE,
+                                          D3DMULTISAMPLE_4_SAMPLES) == D3DERR_NOTAVAILABLE);
+    CHECK(d3d->CheckDeviceMultiSampleType(1, D3DDEVTYPE_HAL, D3DFMT_X8R8G8B8, FALSE,
+                                          D3DMULTISAMPLE_NONE) == D3DERR_INVALIDCALL);
+}
+
+static void test_device_caps(IDirect3D8 *d3d, IDirect3DDevice8 *dev)
+{
+    D3DCAPS8 caps_d3d, caps_dev;
+
+    CHECK(d3d->GetDeviceCaps(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, &caps_d3d) == D3D_OK);
+    CHECK(dev->GetDeviceCaps(&caps_dev) == D3D_OK);
+    CHECK(memcmp(&caps_d3d, &caps_dev, sizeof(caps_d3d)) == 0);
+
+    CHECK(caps_d3d.DeviceType == D3DDEVTYPE_HAL);
+    CHECK(caps_d3d.VertexShaderVersion == 0);
+    CHECK(caps_d3d.PixelShaderVersion == 0);
+    CHECK(caps_d3d.MaxSimultaneousTextures == 2);
+    CHECK(caps_d3d.MaxTextureBlendStages == 2);
+    CHECK(caps_d3d.MaxStreams == 1);
+    CHECK(caps_d3d.StencilCaps == 0);
+    CHECK(caps_d3d.MaxVertexBlendMatrices == 0);
+    CHECK(caps_d3d.MaxActiveLights == 8);
+    CHECK(!(caps_d3d.DevCaps & D3DDEVCAPS_HWTRANSFORMANDLIGHT));
+
+    CHECK(d3d->GetDeviceCaps(1, D3DDEVTYPE_HAL, &caps_d3d) == D3DERR_INVALIDCALL);
+    CHECK(d3d->GetDeviceCaps(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, NULL) == D3DERR_INVALIDCALL);
+    CHECK(d3d->GetDeviceCaps(D3DADAPTER_DEFAULT, D3DDEVTYPE_REF, &caps_d3d) == D3DERR_NOTAVAILABLE);
+    CHECK(dev->GetDeviceCaps(NULL) == D3DERR_INVALIDCALL);
+}
+
+static void test_display_and_validate(IDirect3DDevice8 *dev)
+{
+    D3DDISPLAYMODE mode;
+    DWORD          passes = 0;
+
+    CHECK(dev->GetDisplayMode(&mode) == D3D_OK);
+    CHECK(mode.Width == 960 && mode.Height == 544 && mode.RefreshRate == 60 &&
+          mode.Format == D3DFMT_X8R8G8B8);
+    CHECK(dev->GetDisplayMode(NULL) == D3DERR_INVALIDCALL);
+
+    CHECK(dev->GetAvailableTextureMem() > 0);
+
+    CHECK(dev->ValidateDevice(NULL) == D3DERR_INVALIDCALL);
+    CHECK(dev->ValidateDevice(&passes) == D3D_OK && passes == 1);
+}
+
 static unsigned long refcount(IUnknown *o)
 {
     o->AddRef();
@@ -460,6 +568,8 @@ int main()
     CHECK(d3d->CheckDeviceFormat(0, D3DDEVTYPE_HAL, D3DFMT_X8R8G8B8, 0, D3DRTYPE_TEXTURE, D3DFMT_DXT5) == D3D_OK);
     CHECK(d3d->CheckDeviceFormat(0, D3DDEVTYPE_HAL, D3DFMT_X8R8G8B8, 0, D3DRTYPE_TEXTURE, D3DFMT_P8) ==
           D3DERR_NOTAVAILABLE);
+    test_adapter_info(d3d);
+    test_device_type_checks(d3d);
     memset(&pp, 0, sizeof(pp));
     pp.BackBufferWidth = 32;
     pp.BackBufferHeight = 24;
@@ -471,6 +581,9 @@ int main()
                             &pp, &dev) == D3D_OK);
     if (!dev)
         return 1;
+
+    test_device_caps(d3d, dev);
+    test_display_and_validate(dev);
 
     dev->BeginScene();
     test_state_and_transform(dev);
