@@ -55,6 +55,8 @@ The scaling is a stretch. It does not preserve aspect ratio.
 | Area | What works |
 | ---- | ---------- |
 | Objects | `Direct3DCreate8`, one adapter, `CreateDevice`, `Reset`, `Present`, `BeginScene`/`EndScene`, `CheckDeviceFormat` (see formats below) |
+| Adapter queries | `GetAdapterIdentifier`, `GetAdapterModeCount`/`EnumAdapterModes` (8 modes: 960x544, 640x480, 800x600, 1024x768, each in `X8R8G8B8` and `R5G6B5` at 60 Hz), `GetAdapterMonitor` (a non-null opaque sentinel), `CheckDeviceType`, `CheckDepthStencilMatch`, `CheckDeviceMultiSampleType` (`D3DMULTISAMPLE_NONE` only) |
+| Capabilities | `GetDeviceCaps` on `IDirect3D8` and `IDirect3DDevice8` (identical, honest fixed-function values: no programmable shaders, no stencil, two texture stages, stream 0 only), `GetDisplayMode` (960x544 at 60 Hz, `X8R8G8B8`, matching `GetAdapterDisplayMode`), `GetAvailableTextureMem`, `ValidateDevice` (always one pass) |
 | Primitives | point list, line list/strip, triangle list/strip/fan; `DrawPrimitive`, `DrawIndexedPrimitive`, and the `...UP` variants; 16-bit and 32-bit indices; base vertex index |
 | Vertex formats | FVF codes passed to `SetVertexShader`: `XYZ`, `XYZRHW`, `XYZB1`..`XYZB5` (weights skipped), normal, point size (skipped), diffuse, specular, up to 8 texture coordinate sets with 1, 2, 3 or 4 components |
 | Buffers | vertex and index buffers (`Lock`/`Unlock` with a CPU copy; `Unlock` uploads the locked range), stream 0 only |
@@ -73,7 +75,8 @@ should set `D3DRS_LIGHTING` to `FALSE`. Pretransformed vertices are never
 lit.
 
 - Light types: directional, point and spot. Lights are set with `SetLight` and must be
-  enabled with `LightEnable`.
+  enabled with `LightEnable`. At most 8 enabled lights (the lowest indices) contribute to
+  any one draw call, matching `D3DCAPS8::MaxActiveLights`.
 - Point and spot lights use range cut-off and the three attenuation terms. Spot
   lights use theta, phi and falloff.
 - Colour terms: global ambient (`D3DRS_AMBIENT`), light ambient and diffuse,
@@ -125,7 +128,6 @@ silently ignored.
 | Point sprites and point size | point lists draw, but `POINTSIZE*`, `POINTSCALE*` and `POINTSPRITEENABLE` are not applied |
 | Fill and shade modes | wireframe and point fill, and flat shading, are not applied (always solid, Gouraud) |
 | User clip planes, scissor, dithering, multisampling | not applied |
-| `GetDeviceCaps` | absent from `IDirect3D8` and `IDirect3DDevice8`. Query formats with `CheckDeviceFormat` only |
 | Other | `Present` ignores its arguments, `TestCooperativeLevel` always returns `D3D_OK`, `QueryInterface` is not implemented, windowed mode and multiple adapters are not modelled |
 
 Not every unsupported render state warns. If a port behaves differently from

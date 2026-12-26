@@ -2,6 +2,7 @@
 // for what is and is not covered.
 
 #include <math.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -19,6 +20,95 @@ namespace {
 
 const int kStages = 8;
 const DWORD kMaxLights = 1024; /* D3D8 allows any index; cap to bound memory */
+const int kMaxActiveLights = 8; /* matches D3DCAPS8::MaxActiveLights below */
+
+const D3DDISPLAYMODE kAdapterModes[] = {
+    { 960, 544, 60, D3DFMT_X8R8G8B8 },
+    { 960, 544, 60, D3DFMT_R5G6B5 },
+    { 640, 480, 60, D3DFMT_X8R8G8B8 },
+    { 640, 480, 60, D3DFMT_R5G6B5 },
+    { 800, 600, 60, D3DFMT_X8R8G8B8 },
+    { 800, 600, 60, D3DFMT_R5G6B5 },
+    { 1024, 768, 60, D3DFMT_X8R8G8B8 },
+    { 1024, 768, 60, D3DFMT_R5G6B5 },
+};
+const UINT kAdapterModeCount = sizeof(kAdapterModes) / sizeof(kAdapterModes[0]);
+
+void fill_device_caps(D3DCAPS8 *caps)
+{
+    memset(caps, 0, sizeof(*caps));
+    caps->DeviceType = D3DDEVTYPE_HAL;
+    caps->AdapterOrdinal = 0;
+
+    caps->PresentationIntervals = D3DPRESENT_INTERVAL_DEFAULT | D3DPRESENT_INTERVAL_ONE |
+                                  D3DPRESENT_INTERVAL_IMMEDIATE;
+
+    // Vertex and pixel processing both run on the CPU in system memory;
+    // there is no hardware T&L (D3DDEVCAPS_HWTRANSFORMANDLIGHT is not set).
+    caps->DevCaps = D3DDEVCAPS_EXECUTESYSTEMMEMORY | D3DDEVCAPS_TLVERTEXSYSTEMMEMORY |
+                    D3DDEVCAPS_TEXTUREVIDEOMEMORY | D3DDEVCAPS_DRAWPRIMTLVERTEX |
+                    D3DDEVCAPS_DRAWPRIMITIVES2;
+
+    caps->PrimitiveMiscCaps = D3DPMISCCAPS_MASKZ | D3DPMISCCAPS_CULLNONE | D3DPMISCCAPS_CULLCW |
+                              D3DPMISCCAPS_CULLCCW | D3DPMISCCAPS_COLORWRITEENABLE |
+                              D3DPMISCCAPS_BLENDOP;
+    caps->RasterCaps = D3DPRASTERCAPS_ZTEST | D3DPRASTERCAPS_FOGTABLE | D3DPRASTERCAPS_ZBIAS;
+    caps->ZCmpCaps = D3DPCMPCAPS_NEVER | D3DPCMPCAPS_LESS | D3DPCMPCAPS_EQUAL | D3DPCMPCAPS_LESSEQUAL |
+                     D3DPCMPCAPS_GREATER | D3DPCMPCAPS_NOTEQUAL | D3DPCMPCAPS_GREATEREQUAL |
+                     D3DPCMPCAPS_ALWAYS;
+    caps->AlphaCmpCaps = caps->ZCmpCaps;
+    caps->SrcBlendCaps = D3DPBLENDCAPS_ZERO | D3DPBLENDCAPS_ONE | D3DPBLENDCAPS_SRCCOLOR |
+                         D3DPBLENDCAPS_INVSRCCOLOR | D3DPBLENDCAPS_SRCALPHA |
+                         D3DPBLENDCAPS_INVSRCALPHA | D3DPBLENDCAPS_DESTALPHA |
+                         D3DPBLENDCAPS_INVDESTALPHA | D3DPBLENDCAPS_DESTCOLOR |
+                         D3DPBLENDCAPS_INVDESTCOLOR | D3DPBLENDCAPS_SRCALPHASAT |
+                         D3DPBLENDCAPS_BOTHSRCALPHA | D3DPBLENDCAPS_BOTHINVSRCALPHA;
+    caps->DestBlendCaps = D3DPBLENDCAPS_ZERO | D3DPBLENDCAPS_ONE | D3DPBLENDCAPS_SRCCOLOR |
+                          D3DPBLENDCAPS_INVSRCCOLOR | D3DPBLENDCAPS_SRCALPHA |
+                          D3DPBLENDCAPS_INVSRCALPHA | D3DPBLENDCAPS_DESTALPHA |
+                          D3DPBLENDCAPS_INVDESTALPHA | D3DPBLENDCAPS_DESTCOLOR |
+                          D3DPBLENDCAPS_INVDESTCOLOR | D3DPBLENDCAPS_SRCALPHASAT;
+
+    caps->TextureCaps = D3DPTEXTURECAPS_PERSPECTIVE | D3DPTEXTURECAPS_ALPHA | D3DPTEXTURECAPS_MIPMAP;
+    caps->TextureFilterCaps = D3DPTFILTERCAPS_MINFPOINT | D3DPTFILTERCAPS_MINFLINEAR |
+                              D3DPTFILTERCAPS_MIPFPOINT | D3DPTFILTERCAPS_MIPFLINEAR |
+                              D3DPTFILTERCAPS_MAGFPOINT | D3DPTFILTERCAPS_MAGFLINEAR;
+    caps->TextureAddressCaps = D3DPTADDRESSCAPS_WRAP | D3DPTADDRESSCAPS_MIRROR |
+                               D3DPTADDRESSCAPS_CLAMP | D3DPTADDRESSCAPS_INDEPENDENTUV;
+
+    caps->MaxTextureWidth = 2048;
+    caps->MaxTextureHeight = 2048;
+    caps->MaxAnisotropy = 1;
+    caps->MaxVertexW = 1.0e10f;
+    caps->MaxPointSize = 1.0f;
+
+    caps->StencilCaps = 0; /* stencil is not implemented */
+
+    caps->FVFCaps = 2; /* two simultaneous texture coordinate sets are passed through */
+    caps->TextureOpCaps = D3DTEXOPCAPS_DISABLE | D3DTEXOPCAPS_SELECTARG1 | D3DTEXOPCAPS_SELECTARG2 |
+                          D3DTEXOPCAPS_MODULATE | D3DTEXOPCAPS_MODULATE2X |
+                          D3DTEXOPCAPS_MODULATE4X | D3DTEXOPCAPS_ADD | D3DTEXOPCAPS_ADDSIGNED |
+                          D3DTEXOPCAPS_ADDSIGNED2X | D3DTEXOPCAPS_SUBTRACT |
+                          D3DTEXOPCAPS_ADDSMOOTH | D3DTEXOPCAPS_BLENDDIFFUSEALPHA |
+                          D3DTEXOPCAPS_BLENDTEXTUREALPHA | D3DTEXOPCAPS_BLENDFACTORALPHA |
+                          D3DTEXOPCAPS_BLENDCURRENTALPHA | D3DTEXOPCAPS_DOTPRODUCT3;
+    caps->MaxTextureBlendStages = 2;
+    caps->MaxSimultaneousTextures = 2;
+
+    caps->VertexProcessingCaps = D3DVTXPCAPS_DIRECTIONALLIGHTS | D3DVTXPCAPS_POSITIONALLIGHTS |
+                                 D3DVTXPCAPS_LOCALVIEWER | D3DVTXPCAPS_MATERIALSOURCE7;
+    caps->MaxActiveLights = (DWORD)kMaxActiveLights;
+    caps->MaxVertexBlendMatrices = 0; /* vertex blend weights are parsed but not applied */
+
+    caps->MaxPrimitiveCount = 0xFFFFFu;
+    caps->MaxVertexIndex = 0xFFFFFu;
+    caps->MaxStreams = 1; /* stream 0 only */
+    caps->MaxStreamStride = 0xFFFFu;
+
+    caps->VertexShaderVersion = 0; /* no programmable vertex shaders */
+    caps->PixelShaderVersion = 0;  /* no programmable pixel shaders */
+    caps->MaxPixelShaderValue = 1.0f;
+}
 
 float dw2f(DWORD v)
 {
@@ -816,6 +906,31 @@ public:
         return D3D_OK;
     }
 
+    HRESULT GetDeviceCaps(D3DCAPS8 *caps) override
+    {
+        if (!caps)
+            return D3DERR_INVALIDCALL;
+        fill_device_caps(caps);
+        return D3D_OK;
+    }
+    HRESULT GetDisplayMode(D3DDISPLAYMODE *mode) override
+    {
+        if (!mode)
+            return D3DERR_INVALIDCALL;
+        // Matches GetAdapterDisplayMode: the real display, not the
+        // application's virtual back-buffer size (see Reset()).
+        *mode = kAdapterModes[0];
+        return D3D_OK;
+    }
+    UINT GetAvailableTextureMem() override { return 128u * 1024u * 1024u; }
+    HRESULT ValidateDevice(DWORD *num_passes) override
+    {
+        if (!num_passes)
+            return D3DERR_INVALIDCALL;
+        *num_passes = 1;
+        return D3D_OK;
+    }
+
 private:
     static D3DLIGHT8 default_light()
     {
@@ -927,10 +1042,71 @@ public:
     {
         if (adapter || !mode)
             return D3DERR_INVALIDCALL;
-        mode->Width = 960;
-        mode->Height = 544;
-        mode->RefreshRate = 60;
-        mode->Format = D3DFMT_X8R8G8B8;
+        *mode = kAdapterModes[0];
+        return D3D_OK;
+    }
+    HRESULT GetAdapterIdentifier(UINT adapter, DWORD, D3DADAPTER_IDENTIFIER8 *id) override
+    {
+        if (adapter || !id)
+            return D3DERR_INVALIDCALL;
+        memset(id, 0, sizeof(*id));
+        snprintf(id->Driver, sizeof(id->Driver), "%s", "vr_d3d8.so");
+        snprintf(id->Description, sizeof(id->Description), "%s", "Vita Runtime Direct3D 8 Shim");
+        id->DriverVersion = 1;
+        return D3D_OK;
+    }
+    UINT GetAdapterModeCount(UINT adapter) override { return adapter ? 0 : kAdapterModeCount; }
+    HRESULT EnumAdapterModes(UINT adapter, UINT mode_index, D3DDISPLAYMODE *mode) override
+    {
+        if (adapter || !mode || mode_index >= kAdapterModeCount)
+            return D3DERR_INVALIDCALL;
+        *mode = kAdapterModes[mode_index];
+        return D3D_OK;
+    }
+    HMONITOR GetAdapterMonitor(UINT adapter) override
+    {
+        return adapter ? nullptr : (HMONITOR)(uintptr_t)1;
+    }
+    HRESULT CheckDeviceType(UINT adapter, D3DDEVTYPE type, D3DFORMAT display_fmt, D3DFORMAT back_fmt,
+                            BOOL) override
+    {
+        if (adapter)
+            return D3DERR_INVALIDCALL;
+        if (type != D3DDEVTYPE_HAL)
+            return D3DERR_NOTAVAILABLE;
+        bool ok_display = display_fmt == D3DFMT_X8R8G8B8 || display_fmt == D3DFMT_R5G6B5;
+        bool ok_back = back_fmt == D3DFMT_X8R8G8B8 || back_fmt == D3DFMT_R5G6B5;
+        return ok_display && ok_back ? D3D_OK : D3DERR_NOTAVAILABLE;
+    }
+    HRESULT CheckDepthStencilMatch(UINT adapter, D3DDEVTYPE type, D3DFORMAT adapter_fmt,
+                                   D3DFORMAT rt_fmt, D3DFORMAT ds_fmt) override
+    {
+        if (adapter)
+            return D3DERR_INVALIDCALL;
+        if (type != D3DDEVTYPE_HAL)
+            return D3DERR_NOTAVAILABLE;
+        bool ok_adapter = adapter_fmt == D3DFMT_X8R8G8B8 || adapter_fmt == D3DFMT_A8R8G8B8 ||
+                          adapter_fmt == D3DFMT_R5G6B5;
+        bool ok_rt = rt_fmt == D3DFMT_X8R8G8B8 || rt_fmt == D3DFMT_A8R8G8B8 || rt_fmt == D3DFMT_R5G6B5;
+        bool ok_ds = ds_fmt == D3DFMT_D16 || ds_fmt == D3DFMT_D24S8 || ds_fmt == D3DFMT_D24X8;
+        return ok_adapter && ok_rt && ok_ds ? D3D_OK : D3DERR_NOTAVAILABLE;
+    }
+    HRESULT CheckDeviceMultiSampleType(UINT adapter, D3DDEVTYPE type, D3DFORMAT fmt, BOOL,
+                                       D3DMULTISAMPLE_TYPE ms) override
+    {
+        if (adapter)
+            return D3DERR_INVALIDCALL;
+        if (type != D3DDEVTYPE_HAL || ms != D3DMULTISAMPLE_NONE)
+            return D3DERR_NOTAVAILABLE;
+        return (fmt == D3DFMT_X8R8G8B8 || fmt == D3DFMT_R5G6B5) ? D3D_OK : D3DERR_NOTAVAILABLE;
+    }
+    HRESULT GetDeviceCaps(UINT adapter, D3DDEVTYPE type, D3DCAPS8 *caps) override
+    {
+        if (adapter || !caps)
+            return D3DERR_INVALIDCALL;
+        if (type != D3DDEVTYPE_HAL)
+            return D3DERR_NOTAVAILABLE;
+        fill_device_caps(caps);
         return D3D_OK;
     }
     HRESULT CheckDeviceFormat(UINT adapter, D3DDEVTYPE, D3DFORMAT, DWORD usage, D3DRESOURCETYPE rtype,
@@ -1403,6 +1579,7 @@ void Device::light_vertices(const FvfInfo &f, const uint8_t *src, UINT stride, U
         D3DCOLORVALUE ms = source(D3DRS_SPECULARMATERIALSOURCE, material_.Specular);
         D3DCOLORVALUE me = source(D3DRS_EMISSIVEMATERIALSOURCE, material_.Emissive);
 
+        int active_lights = 0;
         for (size_t li = 0; li < lights_.size(); li++) {
             const D3DLIGHT8 &l = lights_[li].desc;
             V3 L;
@@ -1410,6 +1587,10 @@ void Device::light_vertices(const FvfInfo &f, const uint8_t *src, UINT stride, U
 
             if (!lights_[li].enabled)
                 continue;
+            // D3DCAPS8::MaxActiveLights: only the lowest-indexed enabled
+            // lights contribute once that many are already lit.
+            if (active_lights++ >= kMaxActiveLights)
+                break;
             if (l.Type == D3DLIGHT_DIRECTIONAL) {
                 L = norm(v3(-l.Direction.x, -l.Direction.y, -l.Direction.z));
             } else {
