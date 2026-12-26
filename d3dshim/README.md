@@ -67,10 +67,23 @@ The scaling is a stretch. It does not preserve aspect ratio.
 | Transforms | world (index 0), view, projection, texture matrices are stored; `MultiplyTransform` |
 | Render states | `ZENABLE`, `ZWRITEENABLE`, `ZFUNC`, `ZBIAS`, alpha test (`ALPHATESTENABLE`, `ALPHAFUNC`, `ALPHAREF`), alpha blending (`SRCBLEND`, `DESTBLEND` including `BOTHSRCALPHA` and `BOTHINVSRCALPHA`, `BLENDOP`), `CULLMODE`, `COLORWRITEENABLE`, `SPECULARENABLE`, `TEXTUREFACTOR`, linear fog, plus the lighting states below |
 | Clear | colour and depth, with optional rectangles clipped to the viewport |
-| Texture stages | two stages (see limits below): colour and alpha ops `DISABLE`, `SELECTARG1/2`, `MODULATE`, `MODULATE2X/4X`, `ADD`, `ADDSIGNED`, `ADDSIGNED2X`, `SUBTRACT`, `ADDSMOOTH`, `BLENDDIFFUSEALPHA`, `BLENDTEXTUREALPHA`, `BLENDFACTORALPHA`, `BLENDCURRENTALPHA`, `DOTPRODUCT3`; arguments `DIFFUSE`, `CURRENT`, `TEXTURE`, `TFACTOR`, `SPECULAR`, with `COMPLEMENT` and `ALPHAREPLICATE`; `ADDRESSU/V` wrap, mirror, clamp; point and linear mag/min/mip filters |
+| Texture stages | two stages (see limits below): colour and alpha ops `DISABLE`, `SELECTARG1/2`, `MODULATE`, `MODULATE2X/4X`, `ADD`, `ADDSIGNED`, `ADDSIGNED2X`, `SUBTRACT`, `ADDSMOOTH`, `BLENDDIFFUSEALPHA`, `BLENDTEXTUREALPHA`, `BLENDFACTORALPHA`, `BLENDCURRENTALPHA`, `DOTPRODUCT3`; arguments `DIFFUSE`, `CURRENT`, `TEXTURE`, `TFACTOR`, `SPECULAR`, with `COMPLEMENT` and `ALPHAREPLICATE`; `ADDRESSU/V` wrap, mirror, clamp; point and linear mag/min/mip filters; stages with no texture bound (see below) |
 | Texture coordinate generation and transform (stages 0 and 1) | `TEXCOORDINDEX`: the set index, or the generated coordinates `TCI_CAMERASPACENORMAL`, `TCI_CAMERASPACEPOSITION`, `TCI_CAMERASPACEREFLECTIONVECTOR` (camera space = object space transformed by world * view; the normal uses its inverse transpose). `TEXTURETRANSFORMFLAGS`: `DISABLE`, `COUNT1`..`COUNT4` (multiplies the (possibly generated) coordinate, padded to a 4-vector, by the stage's `D3DTS_TEXTURE0`/`D3DTS_TEXTURE1` matrix), `PROJECTED` (divides by the last of `COUNT2`..`COUNT4` components). Computed on the CPU for both the lit and unlit vertex paths, so it needs no shader support on either backend |
 | State blocks | `CreateStateBlock` (`D3DSBT_ALL`/`PIXELSTATE`/`VERTEXSTATE`), `BeginStateBlock`/`EndStateBlock`, `ApplyStateBlock`, `CaptureStateBlock`, `DeleteStateBlock` (see below) |
 | Vertex shaders (declaration-only) | `CreateVertexShader`/`DeleteVertexShader` for a stream-0, fixed-function vertex declaration (no bytecode); `SetVertexShaderConstant`/`GetVertexShaderConstant`, 96 float4 registers (see below) |
+
+### Stages with no texture bound
+
+As in Direct3D, a stage with no texture does not sample one. If its colour op
+reads `D3DTA_TEXTURE` through an argument it uses, the op becomes
+`SELECTARG1(CURRENT)` for that draw; the alpha op is checked and replaced the
+same way, independently. In stage 0 `CURRENT` is the diffuse colour, so an
+untextured draw with the default stage states shows the vertex colour and
+alpha. The whole op is replaced: `MODULATE(TEXTURE, TFACTOR)` with no texture
+gives `CURRENT`, not the texture factor. The stored stage states do not change,
+and `BLENDTEXTUREALPHA` whose arguments do not name the texture is left as is
+(it sees an alpha of 1). `vr_gfx` used directly still samples opaque white for
+a null texture.
 
 ### Lighting
 

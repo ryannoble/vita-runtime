@@ -1254,7 +1254,7 @@ static void test_state_block_texture_lifetime(IDirect3DDevice8 *dev)
     tl_quad(v, 0, 0, 4, 4, D3DCOLOR_XRGB(255, 255, 255));
     CHECK(dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, v, sizeof(TLVertex)) == D3D_OK);
     read_all();
-    CHECK(px_is(2, 2, 255, 255, 255)); // no texture bound live: an unbound stage samples white
+    CHECK(px_is(2, 2, 255, 255, 255)); // no texture bound live: the diffuse colour shows
 
     CHECK(dev->ApplyStateBlock(token) == D3D_OK); // rebinds the texture the block held
     dev->Clear(0, NULL, D3DCLEAR_TARGET, D3DCOLOR_XRGB(0, 0, 255), 1.0f, 0);
@@ -1417,6 +1417,99 @@ static void test_vertex_shader_constants(IDirect3DDevice8 *dev)
     CHECK(dev->GetVertexShaderConstant(10, out, 2) == D3D_OK);
     CHECK(memcmp(out, data, sizeof(data)) == 0); // unchanged
     CHECK(dev->DeleteStateBlock(token) == D3D_OK);
+}
+
+// With no texture bound, a colour or alpha op that reads D3DTA_TEXTURE passes
+// CURRENT (the diffuse colour in stage 0) through, as Direct3D does. Starts
+// from a fresh device so the default stage states are the real ones.
+static void test_untextured_stages(IDirect3D8 *d3d)
+{
+    D3DPRESENT_PARAMETERS pp;
+    IDirect3DDevice8 *dev = NULL;
+    TLVertex v[4];
+
+    memset(&pp, 0, sizeof(pp));
+    pp.BackBufferWidth = 32;
+    pp.BackBufferHeight = 24;
+    pp.BackBufferFormat = D3DFMT_X8R8G8B8;
+    pp.Windowed = TRUE;
+    CHECK(d3d->CreateDevice(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, NULL,
+                            D3DCREATE_SOFTWARE_VERTEXPROCESSING, &pp, &dev) == D3D_OK);
+    if (!dev)
+        return;
+    dev->BeginScene();
+    dev->SetVertexShader(kTLFVF);
+    dev->SetRenderState(D3DRS_LIGHTING, FALSE);
+
+    auto draw = [&](D3DCOLOR diffuse) {
+        dev->Clear(0, NULL, D3DCLEAR_TARGET, D3DCOLOR_XRGB(0, 0, 255), 1.0f, 0);
+        tl_quad(v, 0, 0, 4, 4, diffuse);
+        CHECK(dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, v, sizeof(TLVertex)) == D3D_OK);
+        read_all();
+    };
+
+    // Default stage states (alpha is SELECTARG1 of the texture): a translucent
+    // untextured quad keeps its diffuse alpha.
+    dev->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
+    dev->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
+    dev->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
+    draw(D3DCOLOR_ARGB(128, 255, 0, 0));
+    CHECK(px_is(2, 2, 128, 0, 127));
+    dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+
+    dev->SetRenderState(D3DRS_TEXTUREFACTOR, D3DCOLOR_XRGB(255, 255, 0));
+
+    // SELECTARG1 of the texture, even complemented, gives the diffuse colour.
+    dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+    draw(D3DCOLOR_XRGB(0, 255, 0));
+    CHECK(px_is(2, 2, 0, 255, 0));
+    dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE | D3DTA_COMPLEMENT);
+    draw(D3DCOLOR_XRGB(0, 255, 0));
+    CHECK(px_is(2, 2, 0, 255, 0));
+
+    // The whole op is replaced, so the other argument is not applied.
+    dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE);
+    dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+    dev->SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_TFACTOR);
+    draw(D3DCOLOR_XRGB(0, 255, 0));
+    CHECK(px_is(2, 2, 0, 255, 0));
+
+    // An op that never reads its texture argument is left alone.
+    dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG2);
+    draw(D3DCOLOR_XRGB(0, 255, 0));
+    CHECK(px_is(2, 2, 255, 255, 0));
+
+    // The second argument counts too.
+    dev->SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_TEXTURE);
+    draw(D3DCOLOR_XRGB(0, 255, 0));
+    CHECK(px_is(2, 2, 0, 255, 0));
+
+    // In stage 1, CURRENT is the result of stage 0.
+    dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+    dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TFACTOR);
+    dev->SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_ADD);
+    dev->SetTextureStageState(1, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+    dev->SetTextureStageState(1, D3DTSS_COLORARG2, D3DTA_CURRENT);
+    draw(D3DCOLOR_XRGB(0, 255, 0));
+    CHECK(px_is(2, 2, 255, 255, 0));
+
+    // The substitution is per draw: stored stage states are untouched and a
+    // texture bound later is sampled again.
+    DWORD value = 0;
+    CHECK(dev->GetTextureStageState(1, D3DTSS_COLOROP, &value) == D3D_OK && value == D3DTOP_ADD);
+    IDirect3DTexture8 *tex = create_quadrant_texture(dev);
+    CHECK(tex != NULL);
+    if (tex) {
+        dev->SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+        dev->SetTexture(1, tex);
+        draw(D3DCOLOR_XRGB(255, 255, 255));
+        CHECK(px_is(0, 0, 255, 0, 0));
+        dev->SetTexture(1, NULL);
+        CHECK(tex->Release() == 0);
+    }
+
+    dev->EndScene();
+    CHECK(dev->Release() == 0);
 }
 
 // Never calling SetMaterial leaves an all-zero material, as in Direct3D:
@@ -1677,6 +1770,7 @@ int main()
     test_refcounts(dev);
     test_surface_refcounts(dev);
     CHECK(dev->Release() == 0);
+    test_untextured_stages(d3d);
     test_default_material(d3d);
     test_device_outlived(d3d);
     test_backbuffer_and_depth_stencil(d3d);
