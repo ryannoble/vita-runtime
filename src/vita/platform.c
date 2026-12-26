@@ -9,6 +9,7 @@
 #include <psp2/kernel/threadmgr.h>
 
 #include "vr/vr_platform.h"
+#include "../fs_internal.h"
 #include "../internal.h"
 
 static uint64_t g_start_us;
@@ -50,6 +51,7 @@ vr_result vr_platform_init(const vr_platform_desc *desc)
     sceIoMkdir(g_data_root, 0777);
     g_log_file = sceIoOpen(log_path, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_APPEND,
                            0666);
+    vr__fs_reset(); /* writable folders do not carry over to a new root */
     g_start_us = sceKernelGetProcessTimeWide();
     return VR_OK;
 }
@@ -57,6 +59,7 @@ vr_result vr_platform_init(const vr_platform_desc *desc)
 void vr_platform_shutdown(void)
 {
     vr__input_shutdown();
+    vr__fs_reset();
     if (g_log_file >= 0) {
         sceIoClose(g_log_file);
         g_log_file = -1;

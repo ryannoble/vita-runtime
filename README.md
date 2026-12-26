@@ -12,7 +12,8 @@ See [CONTRIBUTING.md](CONTRIBUTING.md).
 | Module                        | Host backend    | Vita backend |
 | ----------------------------- | --------------- | ------------ |
 | `vr_platform` (time, logging) | done            | done; verified on hardware |
-| `vr_fs` (read-only files)     | done            | done; verified on hardware |
+| `vr_fs` (files: reading)      | done            | done; verified on hardware |
+| `vr_fs` (writing, listing)    | done            | done; not yet tested on hardware |
 | `vr_input` (pad, touch)       | headless or SDL2 gamepad | done; verified on hardware (buttons, sticks, front and rear touch) |
 | `vr_gfx` (3D, fixed-function) | software reference rasterizer; SDL2 window optional | vitaGL; verified on hardware (60 fps) |
 | `vr_audio` (mixer)            | software mixer; SDL2 device optional | sceAudioOut; verified on hardware |
@@ -21,6 +22,27 @@ See [CONTRIBUTING.md](CONTRIBUTING.md).
 | Direct3D 8 shim (`d3dshim/`)  | done, on top of `vr_gfx` | verified on hardware (lighting, depth, culling, textures) |
 | Direct3D 9 shim               | planned         | planned      |
 | Shader translator (→ GXP)     | planned         | planned      |
+
+## Save files and settings
+
+Nothing is writable until the application names one folder under the data
+root. Everything outside it, such as user-supplied data stored beside it,
+cannot be changed through `vr_fs`.
+
+```c
+vr_fs_set_writable_dir("save");
+vr_file_write_all("save/settings.bin", data, size); /* create or replace */
+vr_file_append("save/history.txt", line, length);
+vr_dir_list("save", callback, user);                /* name, size, folder? */
+vr_file_delete("save/settings.bin");
+```
+
+A write goes to a temporary file that is flushed and then renamed into place,
+so an interruption leaves the complete old or the complete new file, never a
+truncated one. Recovery happens when the file is next used, with the writable
+folder set. The host tests simulate every interruption point; real power loss
+has not been tested on hardware. See [vr_fs.h](include/vr/vr_fs.h) for the
+exact rules.
 
 ## Building and testing (host)
 

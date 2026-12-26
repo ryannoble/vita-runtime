@@ -6,6 +6,7 @@
 #include <time.h>
 
 #include "vr/vr_platform.h"
+#include "../fs_internal.h"
 #include "../internal.h"
 
 static uint64_t g_start_us;
@@ -33,6 +34,7 @@ vr_result vr_platform_init(const vr_platform_desc *desc)
             return VR_ERR_INVALID_ARG;
         memcpy(g_data_root, desc->data_root, len + 1);
     }
+    vr__fs_reset(); /* writable folders do not carry over to a new root */
     g_start_us = now_us();
     return VR_OK;
 }
@@ -40,6 +42,7 @@ vr_result vr_platform_init(const vr_platform_desc *desc)
 void vr_platform_shutdown(void)
 {
     vr__input_shutdown();
+    vr__fs_reset();
 }
 
 uint64_t vr_time_us(void)

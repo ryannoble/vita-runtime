@@ -34,3 +34,8 @@ add_executable(vr_shader_cache_tests test_shader_cache.c)
 target_link_libraries(vr_shader_cache_tests PRIVATE vita_runtime)
 target_include_directories(vr_shader_cache_tests PRIVATE ${PROJECT_SOURCE_DIR}/src)
 add_test(NAME vr_shader_cache_tests COMMAND vr_shader_cache_tests)
+
+add_executable(vr_fs_write_tests test_fs_write.c)
+target_link_libraries(vr_fs_write_tests PRIVATE vita_runtime)
+target_include_directories(vr_fs_write_tests PRIVATE ${PROJECT_SOURCE_DIR}/src)
+add_test(NAME vr_fs_write_tests COMMAND vr_fs_write_tests)

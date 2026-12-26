@@ -16,11 +16,45 @@ available. Records are bounded to 2047 bytes including the newline. Shutdown
 closes the log handle. Sleep requests larger than the SDK's 32-bit argument are
 split into chunks.
 
-The filesystem backend uses `sceIoOpen`/`sceIoRead`/`sceIoLseek`/`sceIoClose`
+Reading uses `sceIoOpen`/`sceIoRead`/`sceIoLseek`/`sceIoClose`
 and matches the host behavior: unsafe or over-long paths return
 `VR_ERR_INVALID_ARG`, open failures return `VR_ERR_NOT_FOUND`, read errors
 return `VR_ERR_IO`, short reads are retried until the request is filled or end
 of file, and `vr_file_size()` restores the current position.
+
+### Writing
+
+The write logic (path rules, replace sequence, recovery, listing) is in
+`src/fs_write.c` and is the same code the host tests run; `fs.c` only supplies
+the `sceIo` calls. There is no `rename` that replaces a file (`sceIoRename`
+fails if the destination exists), so replacing `T` goes: write `T.vr-tmp`,
+`sceIoSyncByFd`, rename `T` to `T.vr-bak`, rename `T.vr-tmp` to `T`,
+`sceIoSync` the device, remove `T.vr-bak`. The next open, write, delete or
+listing puts things right:
+
+| Stopped                        | Found                   | Recovery                | Result |
+| ------------------------------ | ----------------------- | ----------------------- | ------ |
+| while writing the temporary    | `T`, partial `.vr-tmp`  | remove `.vr-tmp`        | old    |
+| before moving the old file     | `T`, `.vr-tmp`          | remove `.vr-tmp`        | old    |
+| between the two renames        | `.vr-bak`, `.vr-tmp`    | restore `.vr-bak`, remove `.vr-tmp` | old |
+| before removing the backup     | `T`, `.vr-bak`          | remove `.vr-bak`        | new    |
+| while creating a new file      | `.vr-tmp` only          | remove `.vr-tmp`        | no file |
+
+The write support has been built for the Vita but **not run on hardware**.
+Untested there:
+
+- that each `sceIo` call behaves as assumed, including `sceIoGetstat`
+  returning `0x80010002` for a missing path and `sceIoRename` refusing an
+  existing destination
+- whether `sceIoSyncByFd` and `sceIoSync` make data and renames survive a
+  power loss, and how long they take (`sceIoSync` errors are ignored)
+- what happens when a file with an open read handle is replaced, appended to
+  or deleted (close handles first)
+- behaviour when storage is actually full
+
+The Vita backend does not check for symbolic links the way the host does.
+`vr_platform_smoke` writes, replaces, appends, reads, lists and deletes
+`save/smoke.txt` and logs each result.
 
 The input backend initializes lazily on the first `vr_input_poll()`: analog-wide
 sampling, and touch sampling on both panels. Sticks map 0..255 to -1..1 (up is
@@ -104,13 +138,14 @@ the MAIN port, at lower rates the BGM port. Rates above 48 kHz return
 
 Configure with `-DVR_BUILD_SAMPLES=ON` to link `vr_platform_smoke` and `vr_gfx_spin`. On Vita the smoke sample's
 log should appear at `ux0:data/vr-platform-smoke/log.txt`, report at least 2000
-microseconds elapsed, file result `-2` (not found), and the buttons held at launch. The sample is an ELF;
+microseconds elapsed, file result `-2` (not found), the buttons held at launch,
+and a save round trip with every result `0`, `read ok` and a listed size of 11. The sample is an ELF;
 SELF/VPK packaging is left to the consuming application. `vr_gfx_spin` draws a
 spinning textured square for about five seconds over a pretransformed backdrop.
 It needs `libshacccg.suprx` on the device.
 
 The samples themselves have not been packaged and run, but every Vita backend
-(platform, files, input including both touch panels, graphics through the
+(platform, reading files, input including both touch panels, graphics through the
 Direct3D 8 shim, and audio) has been verified on a PS Vita by an application
 that uses the same code paths, at a locked 60 fps. Before the shader cache,
 the first frame took about 2.4 s while vitaGL compiled the shaders.
