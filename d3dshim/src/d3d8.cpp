@@ -887,6 +887,15 @@ struct LitVertex {
     float   t0[2], t1[2];
 };
 
+// Vertex produced by CPU texture coordinate generation/transform when
+// lighting is off (so colors pass through unchanged). w holds rhw for
+// pretransformed (XYZRHW) vertices and is unused otherwise.
+struct TexCpuVertex {
+    float   x, y, z, w;
+    uint8_t c0[4], c1[4]; /* BGRA, as stored in the application's vertex */
+    float   t0[2], t1[2];
+};
+
 class Texture;
 class VertexBuffer;
 class IndexBuffer;
@@ -1727,6 +1736,14 @@ private:
     void build_state(const FvfInfo &f, vr_render_state *s, int coord_set[2]);
     void light_vertices(const FvfInfo &f, const uint8_t *src, UINT stride, UINT first, UINT count,
                         const int coord_set[2], LitVertex *out);
+    void transform_tex_vertices(const FvfInfo &f, const uint8_t *src, UINT stride, UINT first,
+                                 UINT count, const int coord_set[2], bool stage1_active,
+                                 TexCpuVertex *out);
+    bool stage_needs_tex_cpu(int stage) const
+    {
+        return (tss_[stage][D3DTSS_TEXCOORDINDEX] & 0xFFFF0000u) != D3DTSS_TCI_PASSTHRU ||
+               tss_[stage][D3DTSS_TEXTURETRANSFORMFLAGS] != D3DTTFF_DISABLE;
+    }
     HRESULT draw(D3DPRIMITIVETYPE type, UINT prims, const uint8_t *vdata, size_t vsize, vr_buffer *vb,
                  UINT stride, UINT base_vertex, UINT vcount, const uint8_t *idata, vr_buffer *ib,
                  D3DFORMAT ifmt, size_t ib_offset, UINT min_index);
@@ -1753,6 +1770,7 @@ private:
     D3DFORMAT backbuffer_fmt_ = D3DFMT_UNKNOWN;
     D3DFORMAT depth_stencil_fmt_ = D3DFMT_UNKNOWN;
     std::vector<LitVertex> lit_;
+    std::vector<TexCpuVertex> tex_lit_;
     std::vector<uint32_t> remap_;
     bool warned_shader_ = false, warned_streams_ = false, warned_pshader_ = false;
     bool warned_stage_ = false, warned_op_ = false, warned_textrans_ = false;
@@ -2417,9 +2435,13 @@ void Device::build_state(const FvfInfo &f, vr_render_state *s, int coord_set[2])
         vs->color_arg2 = map_arg(tss_[st][D3DTSS_COLORARG2]);
         vs->alpha_arg1 = map_arg(tss_[st][D3DTSS_ALPHAARG1]);
         vs->alpha_arg2 = map_arg(tss_[st][D3DTSS_ALPHAARG2]);
-        if (tss_[st][D3DTSS_TEXTURETRANSFORMFLAGS] ||
-            (tss_[st][D3DTSS_TEXCOORDINDEX] & 0xFFFF0000u))
-            warn_once(warned_textrans_, "texture transforms and generated coordinates");
+        {
+            DWORD tci = tss_[st][D3DTSS_TEXCOORDINDEX] & 0xFFFF0000u;
+            if (tci != D3DTSS_TCI_PASSTHRU && tci != D3DTSS_TCI_CAMERASPACENORMAL &&
+                tci != D3DTSS_TCI_CAMERASPACEPOSITION &&
+                tci != D3DTSS_TCI_CAMERASPACEREFLECTIONVECTOR)
+                warn_once(warned_textrans_, "this generated texture coordinate mode");
+        }
         coord_set[st] = (int)(tss_[st][D3DTSS_TEXCOORDINDEX] & 0xFFFF);
         vs->texcoord = st;
         IDirect3DBaseTexture8 *t = textures_[st];
@@ -2510,6 +2532,108 @@ V3 camera_position(const D3DMATRIX &v)
     V3 t = v3(-v._41, -v._42, -v._43);
     return v3(t.x * inv[0] + t.y * inv[3] + t.z * inv[6], t.x * inv[1] + t.y * inv[4] + t.z * inv[7],
               t.x * inv[2] + t.y * inv[5] + t.z * inv[8]);
+}
+
+// Texture coordinate generation and D3DTS_TEXTURE0/1 transform for one
+// stage, applied on the CPU so it works identically on every backend. cam_p
+// and cam_n are the camera-space position/normal (already normalized by the
+// caller according to D3DRS_NORMALIZENORMALS where that applies); they are
+// unused for D3DTSS_TCI_PASSTHRU.
+void gen_tex_coord(DWORD tci, int set, DWORD flags, const D3DMATRIX &tex_m, const FvfInfo &f,
+                    const uint8_t *vtx, V3 cam_p, V3 cam_n, float dst[2])
+{
+    if (tci == D3DTSS_TCI_PASSTHRU && flags == D3DTTFF_DISABLE) {
+        // No generation, no transform: forward the application's raw texture
+        // coordinates unchanged.
+        dst[0] = dst[1] = 0.0f;
+        if (set < f.tex_count)
+            memcpy(dst, vtx + f.tex[set], f.tex_size[set] >= 2 ? 8u : 4u);
+        return;
+    }
+
+    float s[4];
+    switch (tci) {
+    case D3DTSS_TCI_CAMERASPACENORMAL:
+        s[0] = cam_n.x;
+        s[1] = cam_n.y;
+        s[2] = cam_n.z;
+        s[3] = 1.0f;
+        break;
+    case D3DTSS_TCI_CAMERASPACEPOSITION:
+        s[0] = cam_p.x;
+        s[1] = cam_p.y;
+        s[2] = cam_p.z;
+        s[3] = 1.0f;
+        break;
+    case D3DTSS_TCI_CAMERASPACEREFLECTIONVECTOR: {
+        V3 v = norm(cam_p), n = norm(cam_n);
+        float d2 = 2.0f * dot(v, n);
+        V3 r = sub(v, v3(n.x * d2, n.y * d2, n.z * d2));
+        s[0] = r.x;
+        s[1] = r.y;
+        s[2] = r.z;
+        s[3] = 1.0f;
+        break;
+    }
+    default: // D3DTSS_TCI_PASSTHRU with a transform: pad per the D3D8 fixed
+             // function convention so the texture matrix can translate 2D UVs.
+        if (set < f.tex_count) {
+            int   sz = f.tex_size[set];
+            float tmp[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+            memcpy(tmp, vtx + f.tex[set], (size_t)sz * 4);
+            switch (sz) {
+            case 1:
+                s[0] = tmp[0];
+                s[1] = 1.0f;
+                s[2] = 0.0f;
+                s[3] = 0.0f;
+                break;
+            case 2:
+                s[0] = tmp[0];
+                s[1] = tmp[1];
+                s[2] = 1.0f;
+                s[3] = 0.0f;
+                break;
+            case 3:
+                s[0] = tmp[0];
+                s[1] = tmp[1];
+                s[2] = tmp[2];
+                s[3] = 1.0f;
+                break;
+            default:
+                s[0] = tmp[0];
+                s[1] = tmp[1];
+                s[2] = tmp[2];
+                s[3] = tmp[3];
+                break;
+            }
+        } else {
+            s[0] = 0.0f;
+            s[1] = 0.0f;
+            s[2] = 1.0f;
+            s[3] = 0.0f;
+        }
+        break;
+    }
+
+    if (flags == D3DTTFF_DISABLE) {
+        dst[0] = s[0];
+        dst[1] = s[1];
+        return;
+    }
+    float o[4];
+    for (int j = 0; j < 4; j++)
+        o[j] = s[0] * tex_m.m[0][j] + s[1] * tex_m.m[1][j] + s[2] * tex_m.m[2][j] + s[3] * tex_m.m[3][j];
+    int count = (int)(flags & 0xFF);
+    if ((flags & D3DTTFF_PROJECTED) && count >= 2 && count <= 4) {
+        float w = o[count - 1];
+        if (fabsf(w) > 1e-8f) {
+            o[0] /= w;
+            o[1] /= w;
+        }
+    }
+    dst[0] = o[0];
+    dst[1] = count >= 2 ? o[1] : 0.0f;
 }
 
 uint8_t to_byte(float v)
@@ -2643,13 +2767,83 @@ void Device::light_vertices(const FvfInfo &f, const uint8_t *src, UINT stride, U
         o->c1[1] = to_byte(ms.g * spc[1]);
         o->c1[2] = to_byte(ms.b * spc[2]);
         o->c1[3] = to_byte(ms.a);
+
+        // p and nrm are already in world space (above); the view matrix's
+        // rotational part is orthonormal, so applying it directly (rather
+        // than its inverse-transpose) keeps nrm's length and gives the
+        // correct camera-space normal.
+        V3 cam_p = xform_point(view_, p);
+        V3 cam_n = f.has_normal ? xform_dir(view_, nrm) : v3(0, 0, 1);
         for (int t = 0; t < 2; t++) {
-            float *dst = t ? o->t1 : o->t0;
-            int set = coord_set[t];
-            dst[0] = dst[1] = 0.0f;
-            if (set < f.tex_count)
-                memcpy(dst, vtx + f.tex[set], f.tex_size[set] >= 2 ? 8 : 4);
+            DWORD tci = tss_[t][D3DTSS_TEXCOORDINDEX] & 0xFFFF0000u;
+            DWORD flags = tss_[t][D3DTSS_TEXTURETRANSFORMFLAGS];
+            gen_tex_coord(tci, coord_set[t], flags, tex_[t], f, vtx, cam_p, cam_n, t ? o->t1 : o->t0);
         }
+    }
+}
+
+// Texture coordinate generation/transform for unlit (or pretransformed)
+// vertices: position and colors pass straight through, only t0/t1 are
+// computed on the CPU.
+void Device::transform_tex_vertices(const FvfInfo &f, const uint8_t *src, UINT stride, UINT first,
+                                     UINT count, const int coord_set[2], bool stage1_active,
+                                     TexCpuVertex *out)
+{
+    D3DMATRIX wv;
+    multiply(world_, view_, &wv);
+    float nm[9];
+    bool have_nm = !f.rhw && normal_matrix(wv, nm);
+
+    DWORD tci[2] = { tss_[0][D3DTSS_TEXCOORDINDEX] & 0xFFFF0000u,
+                     tss_[1][D3DTSS_TEXCOORDINDEX] & 0xFFFF0000u };
+    DWORD flags[2] = { tss_[0][D3DTSS_TEXTURETRANSFORMFLAGS], tss_[1][D3DTSS_TEXTURETRANSFORMFLAGS] };
+    if (f.rhw) {
+        // Pretransformed vertices have no meaningful camera space; only
+        // pass-through coordinates apply.
+        tci[0] = tci[1] = D3DTSS_TCI_PASSTHRU;
+    }
+
+    for (UINT n = 0; n < count; n++) {
+        const uint8_t *vtx = src + (size_t)(first + n) * stride;
+        TexCpuVertex *o = &out[n];
+
+        if (f.rhw)
+            memcpy(&o->x, vtx, 16);
+        else {
+            memcpy(&o->x, vtx, 12);
+            o->w = 1.0f;
+        }
+        if (f.has_diffuse)
+            memcpy(o->c0, vtx + f.diffuse, 4);
+        else
+            memset(o->c0, 0xff, 4);
+        if (f.has_specular)
+            memcpy(o->c1, vtx + f.specular, 4);
+        else
+            memset(o->c1, 0, 4);
+
+        V3 cam_p = v3(0, 0, 0), cam_n = v3(0, 0, 1);
+        if (!f.rhw) {
+            V3 p;
+            memcpy(&p, vtx, 12);
+            cam_p = xform_point(wv, p);
+            if (f.has_normal) {
+                V3 raw;
+                memcpy(&raw, vtx + f.normal, 12);
+                cam_n = have_nm ? v3(raw.x * nm[0] + raw.y * nm[3] + raw.z * nm[6],
+                                     raw.x * nm[1] + raw.y * nm[4] + raw.z * nm[7],
+                                     raw.x * nm[2] + raw.y * nm[5] + raw.z * nm[8])
+                                : xform_dir(wv, raw);
+                if (rs_[D3DRS_NORMALIZENORMALS])
+                    cam_n = norm(cam_n);
+            }
+        }
+
+        gen_tex_coord(tci[0], coord_set[0], flags[0], tex_[0], f, vtx, cam_p, cam_n, o->t0);
+        if (stage1_active)
+            gen_tex_coord(tci[1], coord_set[1], flags[1], tex_[1], f, vtx, cam_p, cam_n, o->t1);
+        else
+            o->t1[0] = o->t1[1] = 0.0f;
     }
 }
 
@@ -2715,6 +2909,57 @@ HRESULT Device::draw(D3DPRIMITIVETYPE type, UINT prims, const uint8_t *vdata, si
         layout.count = 5;
         d.layout = &layout;
         d.vertex_data = lit_.data();
+        d.vertex_count = n;
+        if (idata) {
+            remap_.resize(count);
+            for (UINT i = 0; i < count; i++) {
+                uint32_t v;
+                if (ifmt == D3DFMT_INDEX32) {
+                    memcpy(&v, idata + 4 * (size_t)i, 4);
+                } else {
+                    uint16_t s;
+                    memcpy(&s, idata + 2 * (size_t)i, 2);
+                    v = s;
+                }
+                if (v < min_index || v - min_index >= n)
+                    return D3DERR_INVALIDCALL;
+                remap_[i] = v - min_index;
+            }
+            d.index_data = remap_.data();
+            d.index_type = VR_INDEX_32;
+            d.index_count = count;
+        }
+        return vr_gfx_draw(&d) == VR_OK ? D3D_OK : D3DERR_INVALIDCALL;
+    }
+
+    bool stage1_active = rs.stages[1].color_op != VR_TOP_DISABLE;
+    bool need_tex_cpu = stage_needs_tex_cpu(0) || (stage1_active && stage_needs_tex_cpu(1));
+    if (need_tex_cpu) {
+        // Generate/transform texture coordinates for the referenced range
+        // into a temporary array and draw that; position and colors pass
+        // through unchanged (no lighting is active here).
+        UINT first = idata ? min_index : 0;
+        UINT n = idata ? vcount - min_index : count;
+        tex_lit_.resize(n);
+        transform_tex_vertices(f, vdata + (size_t)base_vertex * stride, stride, first, n, coord_set,
+                               stage1_active, tex_lit_.data());
+        layout.count = 0;
+        layout.stride = sizeof(TexCpuVertex);
+        layout.attrs[layout.count++] = { f.rhw ? VR_ATTR_POSITION_T : VR_ATTR_POSITION,
+                                         f.rhw ? VR_ATTR_FLOAT4 : VR_ATTR_FLOAT3,
+                                         offsetof(TexCpuVertex, x) };
+        if (f.has_diffuse)
+            layout.attrs[layout.count++] = { VR_ATTR_COLOR0, VR_ATTR_UBYTE4_BGRA,
+                                             offsetof(TexCpuVertex, c0) };
+        if (f.has_specular)
+            layout.attrs[layout.count++] = { VR_ATTR_COLOR1, VR_ATTR_UBYTE4_BGRA,
+                                             offsetof(TexCpuVertex, c1) };
+        layout.attrs[layout.count++] = { VR_ATTR_TEXCOORD0, VR_ATTR_FLOAT2, offsetof(TexCpuVertex, t0) };
+        if (stage1_active)
+            layout.attrs[layout.count++] = { VR_ATTR_TEXCOORD1, VR_ATTR_FLOAT2,
+                                             offsetof(TexCpuVertex, t1) };
+        d.layout = &layout;
+        d.vertex_data = tex_lit_.data();
         d.vertex_count = n;
         if (idata) {
             remap_.resize(count);

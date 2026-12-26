@@ -65,7 +65,8 @@ The scaling is a stretch. It does not preserve aspect ratio.
 | Transforms | world (index 0), view, projection, texture matrices are stored; `MultiplyTransform` |
 | Render states | `ZENABLE`, `ZWRITEENABLE`, `ZFUNC`, `ZBIAS`, alpha test (`ALPHATESTENABLE`, `ALPHAFUNC`, `ALPHAREF`), alpha blending (`SRCBLEND`, `DESTBLEND` including `BOTHSRCALPHA` and `BOTHINVSRCALPHA`, `BLENDOP`), `CULLMODE`, `COLORWRITEENABLE`, `SPECULARENABLE`, `TEXTUREFACTOR`, linear fog, plus the lighting states below |
 | Clear | colour and depth, with optional rectangles clipped to the viewport |
-| Texture stages | two stages (see limits below): colour and alpha ops `DISABLE`, `SELECTARG1/2`, `MODULATE`, `MODULATE2X/4X`, `ADD`, `ADDSIGNED`, `ADDSIGNED2X`, `SUBTRACT`, `ADDSMOOTH`, `BLENDDIFFUSEALPHA`, `BLENDTEXTUREALPHA`, `BLENDFACTORALPHA`, `BLENDCURRENTALPHA`, `DOTPRODUCT3`; arguments `DIFFUSE`, `CURRENT`, `TEXTURE`, `TFACTOR`, `SPECULAR`, with `COMPLEMENT` and `ALPHAREPLICATE`; `TEXCOORDINDEX` (set index only); `ADDRESSU/V` wrap, mirror, clamp; point and linear mag/min/mip filters |
+| Texture stages | two stages (see limits below): colour and alpha ops `DISABLE`, `SELECTARG1/2`, `MODULATE`, `MODULATE2X/4X`, `ADD`, `ADDSIGNED`, `ADDSIGNED2X`, `SUBTRACT`, `ADDSMOOTH`, `BLENDDIFFUSEALPHA`, `BLENDTEXTUREALPHA`, `BLENDFACTORALPHA`, `BLENDCURRENTALPHA`, `DOTPRODUCT3`; arguments `DIFFUSE`, `CURRENT`, `TEXTURE`, `TFACTOR`, `SPECULAR`, with `COMPLEMENT` and `ALPHAREPLICATE`; `ADDRESSU/V` wrap, mirror, clamp; point and linear mag/min/mip filters |
+| Texture coordinate generation and transform (stages 0 and 1) | `TEXCOORDINDEX`: the set index, or the generated coordinates `TCI_CAMERASPACENORMAL`, `TCI_CAMERASPACEPOSITION`, `TCI_CAMERASPACEREFLECTIONVECTOR` (camera space = object space transformed by world * view; the normal uses its inverse transpose). `TEXTURETRANSFORMFLAGS`: `DISABLE`, `COUNT1`..`COUNT4` (multiplies the (possibly generated) coordinate, padded to a 4-vector, by the stage's `D3DTS_TEXTURE0`/`D3DTS_TEXTURE1` matrix), `PROJECTED` (divides by the last of `COUNT2`..`COUNT4` components). Computed on the CPU for both the lit and unlit vertex paths, so it needs no shader support on either backend |
 | State blocks | `CreateStateBlock` (`D3DSBT_ALL`/`PIXELSTATE`/`VERTEXSTATE`), `BeginStateBlock`/`EndStateBlock`, `ApplyStateBlock`, `CaptureStateBlock`, `DeleteStateBlock` (see below) |
 | Vertex shaders (declaration-only) | `CreateVertexShader`/`DeleteVertexShader` for a stream-0, fixed-function vertex declaration (no bytecode); `SetVertexShaderConstant`/`GetVertexShaderConstant`, 96 float4 registers (see below) |
 
@@ -96,7 +97,9 @@ lit.
   colour still get it lit, while vertices without one stay black until the
   application calls `SetMaterial`.
 - Only the first two texture coordinate sets referenced by stages 0 and 1 are
-  passed through, and only their first two components.
+  passed through, and only their first two components (after any `TCI_*`
+  generation and `D3DTS_TEXTURE0`/`D3DTS_TEXTURE1` transform; see Texture
+  stages above).
 
 ### Reference counting
 
@@ -195,7 +198,7 @@ silently ignored.
 | Vertex streams other than 0 | warns, returns `D3DERR_INVALIDCALL` |
 | More than two texture stages | stages after the second are dropped; warns. Textures can still be set on stages 2..7 |
 | Some texture ops | `PREMODULATE`, `MODULATEALPHA_ADDCOLOR`, `MODULATECOLOR_ADDALPHA`, `MODULATEINVALPHA_ADDCOLOR`, `MODULATEINVCOLOR_ADDALPHA`, `BUMPENVMAP`, `BUMPENVMAPLUMINANCE`, and any other op not listed above fall back to `MODULATE`, with a warning. `BLENDTEXTUREALPHAPM` warns too but is drawn as plain `BLENDTEXTUREALPHA`. `D3DTA_TEMP` is treated as `CURRENT` |
-| Texture transforms and generated coordinates | `TEXTURETRANSFORMFLAGS` and `TCI_*` coordinate generation are ignored; warns. Texture matrices are stored but not applied |
+| Generated texture coordinates on stages 2..7 | `TEXCOORDINDEX`'s `TCI_*` high bits are only applied for stages 0 and 1 (see below); a `TCI_*` mode this shim does not recognize warns and falls back to `TCI_PASSTHRU` |
 | Exponential fog | `EXP` and `EXP2` warn; fog is off for that draw. Only linear fog works. Range-based fog and per-vertex fog are not used |
 | Stencil | stencil render states are stored; enabling stencil warns and has no effect. The stencil value in `Clear` is ignored |
 | Render targets and depth buffers | textures cannot be created with `D3DUSAGE_RENDERTARGET` or `D3DUSAGE_DEPTHSTENCIL`, so there are no offscreen render targets or depth-stencil surfaces, and no `SetRenderTarget`, `CreateRenderTarget` or `CreateDepthStencilSurface`. `GetBackBuffer`, `GetRenderTarget` and `GetDepthStencilSurface` return a descriptor-only surface for the one real back buffer / depth buffer; it cannot be locked or used with `CopyRects` |
