@@ -911,6 +911,177 @@ static void test_image_surface_and_copyrects(IDirect3DDevice8 *dev)
     CHECK(tex->Release() == 0);
 }
 
+// AddDirtyRect does not need to track anything (UnlockRect already uploaded
+// the level), but it still validates the rectangle against the texture's
+// level-0 size.
+static void test_add_dirty_rect(IDirect3DDevice8 *dev)
+{
+    IDirect3DTexture8 *tex = NULL;
+    RECT r;
+
+    CHECK(dev->CreateTexture(4, 4, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &tex) == D3D_OK);
+    CHECK(tex != NULL);
+
+    CHECK(tex->AddDirtyRect(NULL) == D3D_OK); // whole texture
+
+    r.left = 1;
+    r.top = 1;
+    r.right = 3;
+    r.bottom = 3;
+    CHECK(tex->AddDirtyRect(&r) == D3D_OK); // valid sub-rect
+
+    r.left = 3;
+    r.top = 3;
+    r.right = 1;
+    r.bottom = 1;
+    CHECK(tex->AddDirtyRect(&r) == D3DERR_INVALIDCALL); // inverted
+
+    r.left = 0;
+    r.top = 0;
+    r.right = 5;
+    r.bottom = 5;
+    CHECK(tex->AddDirtyRect(&r) == D3DERR_INVALIDCALL); // out of bounds (texture is 4x4)
+
+    CHECK(tex->Release() == 0);
+}
+
+// UpdateTexture: source must be D3DPOOL_SYSTEMMEM, destination D3DPOOL_DEFAULT.
+// It finds the source mip level whose size matches destination level 0 and
+// copies that level and as many of the following ones as both chains have.
+static void test_update_texture(IDirect3DDevice8 *dev)
+{
+    IDirect3DTexture8 *src = NULL, *dst = NULL;
+    D3DLOCKED_RECT lr;
+    TLVertex v[4];
+
+    // Same-size multi-mip copy: both chains are 4x4/2x2/1x1. Mip 1 is
+    // checked directly; mip 0 is checked by rendering through the
+    // destination texture.
+    CHECK(dev->CreateTexture(4, 4, 0, 0, D3DFMT_A8R8G8B8, D3DPOOL_SYSTEMMEM, &src) == D3D_OK);
+    CHECK(dev->CreateTexture(4, 4, 0, 0, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &dst) == D3D_OK);
+    CHECK(src->GetLevelCount() == 3 && dst->GetLevelCount() == 3);
+
+    CHECK(src->LockRect(0, &lr, NULL, 0) == D3D_OK);
+    for (int y = 0; y < 4; y++) {
+        uint32_t *row = (uint32_t *)((uint8_t *)lr.pBits + (size_t)y * lr.Pitch);
+        for (int x = 0; x < 4; x++)
+            row[x] = 0xFFFF0000u; // red
+    }
+    CHECK(src->UnlockRect(0) == D3D_OK);
+    CHECK(src->LockRect(1, &lr, NULL, 0) == D3D_OK);
+    uint32_t *r0 = (uint32_t *)lr.pBits, *r1 = (uint32_t *)((uint8_t *)lr.pBits + lr.Pitch);
+    r0[0] = 0xFF00FF00u; // green
+    r0[1] = 0xFF0000FFu; // blue
+    r1[0] = 0xFFFFFFFFu; // white
+    r1[1] = 0xFF000000u; // black
+    CHECK(src->UnlockRect(1) == D3D_OK);
+
+    CHECK(dev->UpdateTexture(src, dst) == D3D_OK);
+
+    CHECK(dst->LockRect(1, &lr, NULL, 0) == D3D_OK);
+    r0 = (uint32_t *)lr.pBits;
+    r1 = (uint32_t *)((uint8_t *)lr.pBits + lr.Pitch);
+    CHECK(r0[0] == 0xFF00FF00u && r0[1] == 0xFF0000FFu && r1[0] == 0xFFFFFFFFu && r1[1] == 0xFF000000u);
+    CHECK(dst->UnlockRect(1) == D3D_OK);
+
+    dev->Clear(0, NULL, D3DCLEAR_TARGET, 0, 1.0f, 0);
+    dev->SetTexture(0, dst);
+    dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+    dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+    dev->SetVertexShader(kTLFVF);
+    tl_quad(v, 0, 0, 4, 4, D3DCOLOR_XRGB(255, 255, 255));
+    CHECK(dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, v, sizeof(TLVertex)) == D3D_OK);
+    read_all();
+    CHECK(px_is(0, 0, 255, 0, 0));
+    CHECK(px_is(7, 7, 255, 0, 0));
+    dev->SetTexture(0, NULL);
+    dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_DIFFUSE);
+
+    CHECK(src->Release() == 0);
+    CHECK(dst->Release() == 0);
+    src = dst = NULL;
+
+    // Larger source to smaller destination: an 8x8 mip chain (8/4/2/1) onto a
+    // 4x4 destination (4/2/1) copies starting at source mip 1.
+    CHECK(dev->CreateTexture(8, 8, 0, 0, D3DFMT_A8R8G8B8, D3DPOOL_SYSTEMMEM, &src) == D3D_OK);
+    CHECK(dev->CreateTexture(4, 4, 0, 0, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &dst) == D3D_OK);
+    CHECK(src->GetLevelCount() == 4 && dst->GetLevelCount() == 3);
+
+    static const uint32_t kFill[3] = { 0xFF00FFFFu, 0xFFFF00FFu, 0xFFFFFF00u }; // cyan, magenta, yellow
+    for (UINT lvl = 1; lvl <= 3; lvl++) {
+        D3DSURFACE_DESC d;
+        CHECK(src->GetLevelDesc(lvl, &d) == D3D_OK);
+        CHECK(src->LockRect(lvl, &lr, NULL, 0) == D3D_OK);
+        for (UINT y = 0; y < d.Height; y++) {
+            uint32_t *row = (uint32_t *)((uint8_t *)lr.pBits + (size_t)y * lr.Pitch);
+            for (UINT x = 0; x < d.Width; x++)
+                row[x] = kFill[lvl - 1];
+        }
+        CHECK(src->UnlockRect(lvl) == D3D_OK);
+    }
+
+    CHECK(dev->UpdateTexture(src, dst) == D3D_OK);
+
+    for (UINT lvl = 0; lvl < 3; lvl++) {
+        D3DSURFACE_DESC d;
+        CHECK(dst->GetLevelDesc(lvl, &d) == D3D_OK);
+        CHECK(dst->LockRect(lvl, &lr, NULL, 0) == D3D_OK);
+        bool ok = true;
+        for (UINT y = 0; y < d.Height; y++) {
+            uint32_t *row = (uint32_t *)((uint8_t *)lr.pBits + (size_t)y * lr.Pitch);
+            for (UINT x = 0; x < d.Width; x++)
+                ok = ok && row[x] == kFill[lvl];
+        }
+        CHECK(ok);
+        CHECK(dst->UnlockRect(lvl) == D3D_OK);
+    }
+
+    CHECK(src->Release() == 0);
+    CHECK(dst->Release() == 0);
+    src = dst = NULL;
+
+    // DXT1 format copy: a single compressed block round-trips byte for byte.
+    CHECK(dev->CreateTexture(4, 4, 1, 0, D3DFMT_DXT1, D3DPOOL_SYSTEMMEM, &src) == D3D_OK);
+    CHECK(dev->CreateTexture(4, 4, 1, 0, D3DFMT_DXT1, D3DPOOL_DEFAULT, &dst) == D3D_OK);
+    static const uint8_t kBlock[8] = { 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07 };
+    CHECK(src->LockRect(0, &lr, NULL, 0) == D3D_OK);
+    memcpy(lr.pBits, kBlock, sizeof(kBlock));
+    CHECK(src->UnlockRect(0) == D3D_OK);
+
+    CHECK(dev->UpdateTexture(src, dst) == D3D_OK);
+
+    CHECK(dst->LockRect(0, &lr, NULL, 0) == D3D_OK);
+    CHECK(memcmp(lr.pBits, kBlock, sizeof(kBlock)) == 0);
+    CHECK(dst->UnlockRect(0) == D3D_OK);
+    CHECK(src->Release() == 0);
+    CHECK(dst->Release() == 0);
+    src = dst = NULL;
+
+    // Error paths.
+    IDirect3DTexture8 *esrc = NULL, *edst = NULL, *edst_fmt = NULL, *esrc_small = NULL,
+                       *esrc_nomatch = NULL;
+    CHECK(dev->CreateTexture(4, 4, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_SYSTEMMEM, &esrc) == D3D_OK);
+    CHECK(dev->CreateTexture(4, 4, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &edst) == D3D_OK);
+
+    CHECK(dev->UpdateTexture(NULL, edst) == D3DERR_INVALIDCALL);
+    CHECK(dev->UpdateTexture(esrc, NULL) == D3DERR_INVALIDCALL);
+
+    CHECK(dev->CreateTexture(4, 4, 1, 0, D3DFMT_R5G6B5, D3DPOOL_DEFAULT, &edst_fmt) == D3D_OK);
+    CHECK(dev->UpdateTexture(esrc, edst_fmt) == D3DERR_INVALIDCALL); // format mismatch
+
+    CHECK(dev->CreateTexture(2, 2, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_SYSTEMMEM, &esrc_small) == D3D_OK);
+    CHECK(dev->UpdateTexture(esrc_small, edst) == D3DERR_INVALIDCALL); // source smaller than destination
+
+    CHECK(dev->CreateTexture(6, 6, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_SYSTEMMEM, &esrc_nomatch) == D3D_OK);
+    CHECK(dev->UpdateTexture(esrc_nomatch, edst) == D3DERR_INVALIDCALL); // no matching mip dimension
+
+    CHECK(esrc->Release() == 0);
+    CHECK(edst->Release() == 0);
+    CHECK(edst_fmt->Release() == 0);
+    CHECK(esrc_small->Release() == 0);
+    CHECK(esrc_nomatch->Release() == 0);
+}
+
 // ---- State blocks -----------------------------------------------------------------------
 
 // BeginStateBlock/EndStateBlock record without touching live state;
@@ -1400,6 +1571,51 @@ static void test_state_and_transform(IDirect3DDevice8 *dev)
     CHECK(dev->SetVertexShader(0x12345) == D3DERR_INVALIDCALL);
 }
 
+// Cursor, gamma ramp and resource manager: there is no real hardware cursor
+// or gamma ramp on this target, so these are stored/no-op stubs (see
+// d3dshim/README.md). Must run before anything else touches the gamma ramp,
+// since it checks the identity default set at device creation.
+static void test_cursor_gamma_resource_manager(IDirect3DDevice8 *dev)
+{
+    IDirect3DSurface8 *cursor = NULL;
+    D3DGAMMARAMP ramp, custom;
+
+    CHECK(dev->SetCursorProperties(0, 0, NULL) == D3DERR_INVALIDCALL);
+    CHECK(dev->CreateImageSurface(8, 8, D3DFMT_A8R8G8B8, &cursor) == D3D_OK);
+    CHECK(dev->SetCursorProperties(0, 0, cursor) == D3D_OK);
+    dev->SetCursorPosition(10, 20, 0); // no-op; just must be callable
+    CHECK(cursor->Release() == 0);
+
+    CHECK(dev->ShowCursor(TRUE) == FALSE);  // starts hidden
+    CHECK(dev->ShowCursor(FALSE) == TRUE);  // returns the previous state
+    CHECK(dev->ShowCursor(FALSE) == FALSE);
+
+    memset(&ramp, 0xAA, sizeof(ramp));
+    dev->GetGammaRamp(&ramp);
+    CHECK(ramp.red[0] == 0 && ramp.red[255] == 65535);
+    CHECK(ramp.green[128] == 128 * 257 && ramp.blue[1] == 257);
+
+    memset(&custom, 0, sizeof(custom));
+    for (int i = 0; i < 256; i++) {
+        custom.red[i] = (WORD)(255 - i);
+        custom.green[i] = (WORD)i;
+        custom.blue[i] = 1234;
+    }
+    dev->SetGammaRamp(D3DSGR_NO_CALIBRATION, &custom);
+    memset(&ramp, 0, sizeof(ramp));
+    dev->GetGammaRamp(&ramp);
+    CHECK(ramp.red[10] == 245 && ramp.green[10] == 10 && ramp.blue[200] == 1234);
+
+    dev->SetGammaRamp(D3DSGR_NO_CALIBRATION, NULL); // null-safe, no change
+    dev->GetGammaRamp(NULL);                        // null-safe, no crash
+    memset(&ramp, 0, sizeof(ramp));
+    dev->GetGammaRamp(&ramp);
+    CHECK(ramp.red[10] == 245); // unaffected by the null Set
+
+    CHECK(dev->ResourceManagerDiscardBytes(1024) == D3D_OK);
+    CHECK(dev->ResourceManagerDiscardBytes(0) == D3D_OK);
+}
+
 int main()
 {
     vr_gfx_desc gd = { RW, RH, 0 };
@@ -1444,6 +1660,8 @@ int main()
     test_texgen_camera_space(dev);
     test_surface_texture_level(dev);
     test_image_surface_and_copyrects(dev);
+    test_add_dirty_rect(dev);
+    test_update_texture(dev);
     test_state_block_record_and_apply(dev);
     test_state_block_capture(dev);
     test_state_block_create_types(dev);
@@ -1455,6 +1673,7 @@ int main()
     dev->EndScene();
     CHECK(dev->Present(NULL, NULL, NULL, NULL) == D3D_OK);
 
+    test_cursor_gamma_resource_manager(dev);
     test_refcounts(dev);
     test_surface_refcounts(dev);
     CHECK(dev->Release() == 0);

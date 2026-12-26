@@ -149,6 +149,14 @@ void identity(D3DMATRIX *m)
     m->_11 = m->_22 = m->_33 = m->_44 = 1.0f;
 }
 
+D3DGAMMARAMP identity_gamma_ramp()
+{
+    D3DGAMMARAMP r;
+    for (int i = 0; i < 256; i++)
+        r.red[i] = r.green[i] = r.blue[i] = (WORD)(i * 257);
+    return r;
+}
+
 void multiply(const D3DMATRIX &a, const D3DMATRIX &b, D3DMATRIX *out)
 {
     D3DMATRIX r;
@@ -325,10 +333,26 @@ public:
 
     HRESULT GetSurfaceLevel(UINT Level, IDirect3DSurface8 **ppSurfaceLevel) override;
 
+    HRESULT AddDirtyRect(const RECT *pDirtyRect) override
+    {
+        // UnlockRect already uploaded the modified level, so there is nothing
+        // left to do; just validate the rectangle, as Direct3D 8 does.
+        if (!pDirtyRect)
+            return D3D_OK;
+        if (pDirtyRect->left < 0 || pDirtyRect->top < 0 || pDirtyRect->left > pDirtyRect->right ||
+            pDirtyRect->top > pDirtyRect->bottom || pDirtyRect->right > (LONG)width_ ||
+            pDirtyRect->bottom > (LONG)height_)
+            return D3DERR_INVALIDCALL;
+        return D3D_OK;
+    }
+
     vr_texture *handle() const { return tex_; }
 
-    // Internal accessors used by surfaces (TextureLevelSurface, CopyRects).
+    // Internal accessors used by surfaces (TextureLevelSurface, CopyRects)
+    // and by Device::UpdateTexture.
     vr_format format() const { return vfmt_; }
+    D3DPOOL pool() const { return pool_; }
+    Device *owner() const { return device_; }
     UINT level_width(UINT level) const { return dim(width_, level); }
     UINT level_height(UINT level) const { return dim(height_, level); }
     // Ensures the level's shadow buffer is allocated and returns it; this is
@@ -1135,6 +1159,48 @@ public:
         return D3D_OK;
     }
 
+    HRESULT UpdateTexture(IDirect3DBaseTexture8 *src_tex, IDirect3DBaseTexture8 *dst_tex) override
+    {
+        if (!src_tex || !dst_tex)
+            return D3DERR_INVALIDCALL;
+        // The shim creates every texture (see SetTexture).
+        Texture *src = static_cast<Texture *>(src_tex);
+        Texture *dst = static_cast<Texture *>(dst_tex);
+        if (src->GetType() != D3DRTYPE_TEXTURE || dst->GetType() != D3DRTYPE_TEXTURE ||
+            src->owner() != this || dst->owner() != this || src->pool() != D3DPOOL_SYSTEMMEM ||
+            dst->pool() != D3DPOOL_DEFAULT || src->format() != dst->format())
+            return D3DERR_INVALIDCALL;
+
+        UINT dst_w0 = dst->level_width(0), dst_h0 = dst->level_height(0);
+        if (src->level_width(0) < dst_w0 || src->level_height(0) < dst_h0)
+            return D3DERR_INVALIDCALL;
+
+        UINT src_levels = src->GetLevelCount();
+        UINT s = 0;
+        bool found = false;
+        for (; s < src_levels; s++) {
+            if (src->level_width(s) == dst_w0 && src->level_height(s) == dst_h0) {
+                found = true;
+                break;
+            }
+        }
+        if (!found)
+            return D3DERR_INVALIDCALL;
+
+        UINT dst_levels = dst->GetLevelCount();
+        UINT count = src_levels - s;
+        if (count > dst_levels)
+            count = dst_levels;
+        vr_format fmt = dst->format();
+        for (UINT i = 0; i < count; i++) {
+            size_t bytes =
+                vr_format_level_bytes(fmt, (int)dst->level_width(i), (int)dst->level_height(i));
+            memcpy(dst->level_data(i), src->level_data(s + i), bytes);
+            dst->level_upload(i);
+        }
+        return D3D_OK;
+    }
+
     HRESULT BeginScene() override
     {
         vr_gfx_begin_frame();
@@ -1675,6 +1741,35 @@ public:
         return D3D_OK;
     }
 
+    // There is no real hardware cursor on this target: properties and
+    // position are accepted and ignored, and ShowCursor only tracks the
+    // visibility flag it is documented to return.
+    HRESULT SetCursorProperties(UINT, UINT, IDirect3DSurface8 *cursor_bitmap) override
+    {
+        return cursor_bitmap ? D3D_OK : D3DERR_INVALIDCALL;
+    }
+    void SetCursorPosition(UINT, UINT, DWORD) override {}
+    BOOL ShowCursor(BOOL show) override
+    {
+        BOOL old = cursor_visible_;
+        cursor_visible_ = show ? TRUE : FALSE;
+        return old;
+    }
+
+    // No real gamma ramp either; store and return whatever was last set.
+    void SetGammaRamp(DWORD, const D3DGAMMARAMP *ramp) override
+    {
+        if (ramp)
+            gamma_ = *ramp;
+    }
+    void GetGammaRamp(D3DGAMMARAMP *ramp) override
+    {
+        if (ramp)
+            *ramp = gamma_;
+    }
+
+    HRESULT ResourceManagerDiscardBytes(DWORD) override { return D3D_OK; }
+
 private:
     static D3DLIGHT8 default_light()
     {
@@ -1775,6 +1870,8 @@ private:
     bool warned_shader_ = false, warned_streams_ = false, warned_pshader_ = false;
     bool warned_stage_ = false, warned_op_ = false, warned_textrans_ = false;
     bool warned_fog_ = false, warned_stencil_ = false;
+    BOOL cursor_visible_ = FALSE;
+    D3DGAMMARAMP gamma_ = identity_gamma_ramp();
 
     // Declaration-only vertex shaders: handle (odd, bit 0 set) -> decoded FVF.
     std::unordered_map<DWORD, DWORD> decl_shaders_;

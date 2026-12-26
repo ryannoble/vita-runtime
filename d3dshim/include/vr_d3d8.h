@@ -937,6 +937,19 @@ typedef struct _D3DCAPS8 {
     float MaxPixelShaderValue;
 } D3DCAPS8;
 
+/* ---- Gamma ramp ------------------------------------------------------------------------- */
+
+typedef struct _D3DGAMMARAMP {
+    WORD red[256];
+    WORD green[256];
+    WORD blue[256];
+} D3DGAMMARAMP;
+
+enum {
+    D3DSGR_NO_CALIBRATION = 0x00000000u,
+    D3DSGR_CALIBRATE = 0x00000001u
+};
+
 /* ---- Interfaces ----------------------------------------------------------------------- */
 
 struct IUnknown {
@@ -975,6 +988,7 @@ struct IDirect3DTexture8 : public IDirect3DBaseTexture8 {
     virtual HRESULT LockRect(UINT Level, D3DLOCKED_RECT *pLockedRect, const RECT *pRect, DWORD Flags) = 0;
     virtual HRESULT UnlockRect(UINT Level) = 0;
     virtual HRESULT GetSurfaceLevel(UINT Level, IDirect3DSurface8 **ppSurfaceLevel) = 0;
+    virtual HRESULT AddDirtyRect(const RECT *pDirtyRect) = 0;
 };
 
 struct IDirect3DVertexBuffer8 : public IDirect3DResource8 {
@@ -1013,6 +1027,8 @@ struct IDirect3DDevice8 : public IUnknown {
     virtual HRESULT CopyRects(IDirect3DSurface8 *pSourceSurface, const RECT *pSourceRectsArray,
                               UINT cRects, IDirect3DSurface8 *pDestinationSurface,
                               const POINT *pDestPointsArray) = 0;
+    virtual HRESULT UpdateTexture(IDirect3DBaseTexture8 *pSourceTexture,
+                                  IDirect3DBaseTexture8 *pDestinationTexture) = 0;
 
     virtual HRESULT BeginScene() = 0;
     virtual HRESULT EndScene() = 0;
@@ -1077,6 +1093,17 @@ struct IDirect3DDevice8 : public IUnknown {
     virtual HRESULT GetDisplayMode(D3DDISPLAYMODE *pMode) = 0;
     virtual UINT GetAvailableTextureMem() = 0;
     virtual HRESULT ValidateDevice(DWORD *pNumPasses) = 0;
+
+    /* Cursor, gamma ramp and resource manager. There is no real hardware
+     * cursor or gamma ramp on this target, so these are stored/no-op stubs;
+     * see d3dshim/README.md. */
+    virtual HRESULT SetCursorProperties(UINT XHotSpot, UINT YHotSpot,
+                                        IDirect3DSurface8 *pCursorBitmap) = 0;
+    virtual void SetCursorPosition(UINT XScreenSpace, UINT YScreenSpace, DWORD Flags) = 0;
+    virtual BOOL ShowCursor(BOOL bShow) = 0;
+    virtual void SetGammaRamp(DWORD Flags, const D3DGAMMARAMP *pRamp) = 0;
+    virtual void GetGammaRamp(D3DGAMMARAMP *pRamp) = 0;
+    virtual HRESULT ResourceManagerDiscardBytes(DWORD Bytes) = 0;
 };
 
 struct IDirect3D8 : public IUnknown {
