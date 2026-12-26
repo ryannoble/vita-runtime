@@ -12,8 +12,9 @@ static int find_smoke_file(const vr_dir_entry *entry, void *user)
     return 0;
 }
 
-/* Writes, replaces, appends, reads back, lists and deletes one small file in
- * the writable folder. Returns nonzero if every step behaved. */
+/* Creates and deletes an empty folder, then writes, replaces, appends, reads
+ * back, lists and deletes one small file in the writable folder. Returns
+ * nonzero if every step behaved. */
 static int save_round_trip(void)
 {
     vr_file *file = NULL;
@@ -22,9 +23,13 @@ static int save_round_trip(void)
     int listed = -1;
     vr_result results[4];
     int ok;
+    vr_result made, removed;
 
     if (vr_fs_set_writable_dir("save") != VR_OK)
         return 0;
+    made = vr_dir_create("save/smoke-dir");
+    removed = vr_dir_delete("save/smoke-dir");
+    vr_log(VR_LOG_INFO, "save folder: create %d, delete %d", (int)made, (int)removed);
     results[0] = vr_file_write_all("save/smoke.txt", "first", 5);
     results[1] = vr_file_write_all("save/smoke.txt", "second", 6); /* replace */
     results[2] = vr_file_append("save/smoke.txt", "+more", 5);
@@ -38,8 +43,9 @@ static int save_round_trip(void)
            "save round trip: write %d, replace %d, append %d, read %s, listed size %d, delete %d",
            (int)results[0], (int)results[1], (int)results[2], ok ? "ok" : "failed",
            listed, (int)results[3]);
-    return ok && listed == 11 && results[0] == VR_OK && results[1] == VR_OK &&
-           results[2] == VR_OK && results[3] == VR_OK;
+    return ok && listed == 11 && made == VR_OK && removed == VR_OK &&
+           results[0] == VR_OK && results[1] == VR_OK && results[2] == VR_OK &&
+           results[3] == VR_OK;
 }
 
 /* Original API smoke sample: no game code or data required. */

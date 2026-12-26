@@ -50,9 +50,10 @@ int64_t   vr_file_size(vr_file *file);
  * Interrupted writes: an application that is killed or loses power during a
  * write finds the complete old or the complete new file, never a truncated
  * one. Recovery happens when the file is next opened, written, deleted or
- * listed while the writable folder is set, so set it before reading save
- * files. This is tested on the host by simulating every interruption point;
- * it has not been tested with real power loss on hardware.
+ * listed, or its folder deleted, while the writable folder is set, so set it
+ * before reading save files. This is tested on the host by simulating every
+ * interruption point; it has not been tested with real power loss on
+ * hardware.
  *
  * Close read handles on a file before writing or deleting it. On the host a
  * handle that stays open keeps reading the old contents; what it sees on the
@@ -82,6 +83,15 @@ vr_result vr_file_delete(const char *path);
 
 /* Creates a folder and any missing parents. VR_OK if it already exists. */
 vr_result vr_dir_create(const char *path);
+
+/* Deletes one empty folder; it is never recursive, and the writable folder
+ * itself cannot be deleted. Interrupted writes inside the folder are
+ * recovered first: a restored file counts as contents, a discarded temporary
+ * file does not. VR_ERR_NOT_FOUND if there is no such folder.
+ * VR_ERR_INVALID_ARG if the folder has anything in it (it is then kept, with
+ * its contents), or if path is a file. VR_ERR_NO_MEMORY is possible, as the
+ * contents are listed first. */
+vr_result vr_dir_delete(const char *path);
 
 /* --- Listing ------------------------------------------------------------- */
 

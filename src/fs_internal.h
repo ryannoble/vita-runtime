@@ -29,6 +29,9 @@ vr_result vr__io_mkdir(const char *rel);
  * backend may, and the shared code never relies on it. */
 vr_result vr__io_rename(const char *from, const char *to);
 vr_result vr__io_remove(const char *rel); /* files only */
+/* For a folder the caller has found empty; not every backend's OS call is
+ * known to refuse one that is not. VR_ERR_INVALID_ARG if it does refuse. */
+vr_result vr__io_rmdir(const char *rel);
 /* Best effort: push the folder change that affected rel to storage. */
 void vr__io_commit(const char *rel);
 

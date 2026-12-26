@@ -30,7 +30,7 @@ the `sceIo` calls. There is no `rename` that replaces a file (`sceIoRename`
 fails if the destination exists), so replacing `T` goes: write `T.vr-tmp`,
 `sceIoSyncByFd`, rename `T` to `T.vr-bak`, rename `T.vr-tmp` to `T`,
 `sceIoSync` the device, remove `T.vr-bak`. The next open, write, delete or
-listing puts things right:
+listing, or deleting the folder, puts things right:
 
 | Stopped                        | Found                   | Recovery                | Result |
 | ------------------------------ | ----------------------- | ----------------------- | ------ |
@@ -40,12 +40,18 @@ listing puts things right:
 | before removing the backup     | `T`, `.vr-bak`          | remove `.vr-bak`        | new    |
 | while creating a new file      | `.vr-tmp` only          | remove `.vr-tmp`        | no file |
 
+`vr_dir_delete` recovers the files in the folder, then reads it with
+`sceIoDread` and calls `sceIoRmdir` only if there is no entry besides `.` and
+`..`. The VitaSDK headers do not say what `sceIoRmdir` does with a folder that
+is not empty, so the runtime does not count on it to protect the contents.
+
 The write support has been built for the Vita but **not run on hardware**.
 Untested there:
 
 - that each `sceIo` call behaves as assumed, including `sceIoGetstat`
   returning `0x80010002` for a missing path and `sceIoRename` refusing an
-  existing destination
+  existing destination, and that `sceIoRmdir` removes an empty folder and
+  `sceIoDread` reports every entry of one that is not
 - whether `sceIoSyncByFd` and `sceIoSync` make data and renames survive a
   power loss, and how long they take (`sceIoSync` errors are ignored)
 - what happens when a file with an open read handle is replaced, appended to
@@ -53,8 +59,9 @@ Untested there:
 - behaviour when storage is actually full
 
 The Vita backend does not check for symbolic links the way the host does.
-`vr_platform_smoke` writes, replaces, appends, reads, lists and deletes
-`save/smoke.txt` and logs each result.
+`vr_platform_smoke` creates and deletes the folder `save/smoke-dir`, then
+writes, replaces, appends, reads, lists and deletes `save/smoke.txt`, and logs
+each result.
 
 The input backend initializes lazily on the first `vr_input_poll()`: analog-wide
 sampling, and touch sampling on both panels. Sticks map 0..255 to -1..1 (up is

@@ -209,6 +209,7 @@ static void check_all_mutations(const char *path, vr_result expected)
     CHECK(vr_file_append(path, "x", 1) == expected);
     CHECK(vr_file_delete(path) == expected);
     CHECK(vr_dir_create(path) == expected);
+    CHECK(vr_dir_delete(path) == expected);
 }
 
 static void test_writing_off(void)
@@ -457,20 +458,23 @@ static const char *contents_after(operation op, int done)
     return op == OP_APPEND ? "old+more" : "new contents";
 }
 
-static void interrupt(operation op, vr__fs_step step)
+static void interrupt_file(const char *path, operation op, vr__fs_step step)
 {
     reset();
     if (op != OP_CREATE)
-        CHECK(put_string("save/slot", "old") == VR_OK);
-    else
-        CHECK(vr_dir_create("save/unrelated") == VR_OK);
+        CHECK(put_string(path, "old") == VR_OK);
     arm(step, VR__FS_CRASH);
     if (op == OP_APPEND)
-        CHECK(vr_file_append("save/slot", "+more", 5) == VR_ERR_IO);
+        CHECK(vr_file_append(path, "+more", 5) == VR_ERR_IO);
     else
-        CHECK(put_string("save/slot", "new contents") == VR_ERR_IO);
+        CHECK(put_string(path, "new contents") == VR_ERR_IO);
     CHECK(g_hits == 1);
     disarm();
+}
+
+static void interrupt(operation op, vr__fs_step step)
+{
+    interrupt_file("save/slot", op, step);
 }
 
 typedef struct {
@@ -878,6 +882,164 @@ static void test_listing(void)
     CHECK(!exists(at("save/1")) && !exists(at("save/2")) && !exists(at("save/3")));
 }
 
+/* --- deleting folders --------------------------------------------------- */
+
+static void test_dir_delete(void)
+{
+    entries list;
+
+    reset();
+    /* Not even the writable folder exists yet. */
+    CHECK(vr_dir_delete("save/none") == VR_ERR_NOT_FOUND);
+    CHECK(!exists(at("save")));
+
+    CHECK(vr_dir_create("save/a/b") == VR_OK);
+    CHECK(vr_dir_delete("save/none") == VR_ERR_NOT_FOUND);
+    CHECK(vr_dir_delete("save/no/such") == VR_ERR_NOT_FOUND);
+    CHECK(!exists(at("save/no")));
+
+    /* Only empty folders, one at a time. */
+    CHECK(vr_dir_delete("save/a") == VR_ERR_INVALID_ARG);
+    CHECK(exists(at("save/a/b")));
+    CHECK(vr_dir_delete("save/a/b") == VR_OK);
+    CHECK(!exists(at("save/a/b")) && exists(at("save/a")));
+    CHECK(vr_dir_delete("save/a") == VR_OK);
+    CHECK(!exists(at("save/a")) && exists(at("save")));
+    CHECK(vr_dir_delete("save/a") == VR_ERR_NOT_FOUND);
+
+    /* The last file of a slot, then its folder. */
+    CHECK(put_string("save/slot/data", "d") == VR_OK);
+    CHECK(vr_dir_delete("save/slot") == VR_ERR_INVALID_ARG);
+    CHECK(holds(at("save/slot/data"), "d"));
+    CHECK(vr_file_delete("save/slot/data") == VR_OK);
+    CHECK(vr_dir_delete("save/slot") == VR_OK);
+    CHECK(!exists(at("save/slot")));
+
+    /* A file is not a folder. */
+    CHECK(put_string("save/file", "f") == VR_OK);
+    CHECK(vr_dir_delete("save/file") == VR_ERR_INVALID_ARG);
+    CHECK(vr_dir_delete("save/file/sub") == VR_ERR_INVALID_ARG);
+    CHECK(holds(at("save/file"), "f"));
+    CHECK(vr_file_delete("save/file") == VR_OK);
+
+    /* The writable folder stays, empty as it now is; so does everything
+     * outside it, including a folder whose name starts the same way. */
+    CHECK(mkdir(at("savegame"), 0777) == 0);
+    CHECK(mkdir(at("savegame/empty"), 0777) == 0);
+    CHECK(mkdir(at("other"), 0777) == 0);
+    CHECK(vr_dir_delete("save") == VR_ERR_INVALID_ARG);
+    CHECK(vr_dir_delete("savegame") == VR_ERR_INVALID_ARG);
+    CHECK(vr_dir_delete("savegame/empty") == VR_ERR_INVALID_ARG);
+    CHECK(vr_dir_delete("other") == VR_ERR_INVALID_ARG);
+    CHECK(exists(at("save")) && exists(at("savegame/empty")) && exists(at("other")));
+
+    CHECK(vr_dir_create("save/Slot") == VR_OK);
+    CHECK(vr_dir_delete("save/Slot") == VR_OK);
+    CHECK(vr_dir_create("save/slot") == VR_OK);
+    memset(&list, 0, sizeof(list));
+    CHECK(vr_dir_list("save", record, &list) == VR_OK);
+    CHECK(list.count == 1 && has_entry(&list, "slot", 0, 1));
+    CHECK(vr_dir_delete("save/slot") == VR_OK);
+}
+
+/* A stale temporary file does not keep a folder; a backup is a file. */
+static void test_dir_delete_leftovers(void)
+{
+    reset();
+    CHECK(vr_dir_create("save/dir") == VR_OK);
+    put(at("save/dir/slot.vr-tmp"), "partial");
+    put(at("save/dir/other.vr-tmp"), "partial");
+    CHECK(vr_dir_delete("save/dir") == VR_OK);
+    CHECK(!exists(at("save/dir")));
+
+    CHECK(vr_dir_create("save/dir") == VR_OK);
+    put(at("save/dir/slot.vr-bak"), "old");
+    CHECK(vr_dir_delete("save/dir") == VR_ERR_INVALID_ARG);
+    CHECK(holds(at("save/dir/slot"), "old"));
+    CHECK(strays(g_root) == 0);
+
+    /* A backup of a file that was to be where the folder is asked for. */
+    reset();
+    CHECK(mkdir(at("save"), 0777) == 0);
+    put(at("save/slot.vr-bak"), "old");
+    CHECK(vr_dir_delete("save/slot") == VR_ERR_INVALID_ARG);
+    CHECK(holds(at("save/slot"), "old"));
+    CHECK(strays(g_root) == 0);
+
+    /* A folder under an internal name is content, not a leftover. */
+    reset();
+    CHECK(vr_dir_create("save/dir") == VR_OK);
+    CHECK(mkdir(at("save/dir/x.vr-tmp"), 0777) == 0);
+    CHECK(vr_dir_delete("save/dir") == VR_ERR_INVALID_ARG);
+    CHECK(exists(at("save/dir/x.vr-tmp")));
+}
+
+/* An interrupted save is never lost by deleting its folder. */
+static void test_dir_delete_interrupted(void)
+{
+    static const vr__fs_step steps[] = {
+        VR__FS_STEP_TEMP_CREATED, VR__FS_STEP_TEMP_PARTIAL, VR__FS_STEP_TEMP_SYNCED,
+        VR__FS_STEP_OLD_MOVED, VR__FS_STEP_NEW_IN_PLACE
+    };
+    size_t i;
+    int op;
+
+    for (i = 0; i < COUNT(steps); i++) {
+        for (op = 0; op < OP_COUNT; op++) {
+            const char *expected =
+                contents_after((operation)op, steps[i] == VR__FS_STEP_NEW_IN_PLACE);
+            int before = g_failures;
+
+            interrupt_file("save/dir/slot", (operation)op, steps[i]);
+            if (expected) {
+                CHECK(vr_dir_delete("save/dir") == VR_ERR_INVALID_ARG);
+                CHECK(holds(at("save/dir/slot"), expected));
+            } else {
+                CHECK(vr_dir_delete("save/dir") == VR_OK);
+                CHECK(!exists(at("save/dir")));
+            }
+            CHECK(strays(g_root) == 0);
+            if (g_failures != before)
+                fprintf(stderr, "  (step %d, operation %d)\n", (int)steps[i], op);
+        }
+    }
+}
+
+static void test_dir_delete_links_and_failures(void)
+{
+    reset();
+    put(outside("victim"), "victim");
+    CHECK(vr_dir_create("save/dir") == VR_OK);
+
+    /* Links that listing does not report still keep the folder. */
+    CHECK(symlink(outside("victim"), at("save/dir/link")) == 0);
+    CHECK(vr_dir_delete("save/dir") == VR_ERR_INVALID_ARG);
+    CHECK(exists(at("save/dir/link")));
+    CHECK(unlink(at("save/dir/link")) == 0);
+    CHECK(symlink(outside("missing"), at("save/dir/dangling")) == 0);
+    CHECK(vr_dir_delete("save/dir") == VR_ERR_INVALID_ARG);
+    CHECK(exists(at("save/dir/dangling")));
+    CHECK(unlink(at("save/dir/dangling")) == 0);
+    check_outside_untouched();
+
+    if (geteuid() == 0)
+        return; /* permissions do not stop root */
+
+    /* A leftover that cannot be discarded. */
+    put(at("save/dir/slot.vr-tmp"), "partial");
+    CHECK(chmod(at("save/dir"), 0500) == 0);
+    CHECK(vr_dir_delete("save/dir") == VR_ERR_IO);
+    CHECK(chmod(at("save/dir"), 0700) == 0);
+    CHECK(exists(at("save/dir/slot.vr-tmp")));
+    CHECK(vr_dir_delete("save/dir") == VR_OK);
+
+    CHECK(vr_dir_create("save/dir") == VR_OK);
+    CHECK(chmod(at("save"), 0500) == 0);
+    CHECK(vr_dir_delete("save/dir") == VR_ERR_IO);
+    CHECK(chmod(at("save"), 0700) == 0);
+    CHECK(exists(at("save/dir")));
+}
+
 /* --- open handles and threads ------------------------------------------- */
 
 static int reads_as(vr_file *file, const char *text)
@@ -988,6 +1150,10 @@ int main(void)
     test_recovery_failures();
     test_symlinks();
     test_listing();
+    test_dir_delete();
+    test_dir_delete_leftovers();
+    test_dir_delete_interrupted();
+    test_dir_delete_links_and_failures();
     test_open_handle();
     test_threads();
     vr_platform_shutdown();

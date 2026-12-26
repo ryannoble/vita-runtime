@@ -285,7 +285,7 @@ void vr_audio_shutdown(void)
 void vr_audio_set_master_volume(float volume)
 {
     vr__audio_lock();
-    g.master = volume < 0.0f ? 0.0f : (volume > 1.0f ? 1.0f : volume);
+    g.master = clamp_volume(volume);
     vr__audio_unlock();
 }
 
@@ -352,6 +352,16 @@ vr_voice vr__audio_play_ring(const int16_t *data, size_t ring_frames, size_t sta
     if (!g.ready)
         return 0;
     return start_voice(NULL, desc, data, ring_frames, start_frame, params);
+}
+
+int vr__audio_voice_position_locked(vr_voice id, uint64_t *frames)
+{
+    const voice *v = lookup(id);
+
+    if (!v)
+        return 0;
+    *frames = v->pos >> 32;
+    return 1;
 }
 
 #define WITH_VOICE(id, body)                \

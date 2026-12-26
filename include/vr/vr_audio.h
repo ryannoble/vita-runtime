@@ -25,7 +25,8 @@ typedef struct {
 
 vr_result vr_audio_init(const vr_audio_desc *desc);
 void      vr_audio_shutdown(void);
-void      vr_audio_set_master_volume(float volume); /* 0..1, default 1 */
+/* 0..1, default 1. Clamped like a voice's volume: NaN gives 0. */
+void      vr_audio_set_master_volume(float volume);
 
 /* Mixes frames of interleaved stereo into out. Used by backends; on the
  * host without a device, call it to advance playback (e.g. in tests). */

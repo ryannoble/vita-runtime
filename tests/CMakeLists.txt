@@ -30,6 +30,11 @@ target_link_libraries(vr_audio_ring_tests PRIVATE vita_runtime)
 add_test(NAME vr_audio_ring_tests COMMAND vr_audio_ring_tests)
 set_tests_properties(vr_audio_ring_tests PROPERTIES ENVIRONMENT VR_HEADLESS=1)
 
+add_executable(vr_audio_ring_cursor_tests test_audio_ring_cursor.c)
+target_link_libraries(vr_audio_ring_cursor_tests PRIVATE vita_runtime)
+target_include_directories(vr_audio_ring_cursor_tests PRIVATE ${PROJECT_SOURCE_DIR}/src)
+add_test(NAME vr_audio_ring_cursor_tests COMMAND vr_audio_ring_cursor_tests)
+
 add_executable(vr_shader_cache_tests test_shader_cache.c)
 target_link_libraries(vr_shader_cache_tests PRIVATE vita_runtime)
 target_include_directories(vr_shader_cache_tests PRIVATE ${PROJECT_SOURCE_DIR}/src)

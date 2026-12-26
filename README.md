@@ -35,6 +35,7 @@ vr_file_write_all("save/settings.bin", data, size); /* create or replace */
 vr_file_append("save/history.txt", line, length);
 vr_dir_list("save", callback, user);                /* name, size, folder? */
 vr_file_delete("save/settings.bin");
+vr_dir_delete("save/slot1");               /* an empty folder; not recursive */
 ```
 
 A write goes to a temporary file that is flushed and then renamed into place,

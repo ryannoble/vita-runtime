@@ -249,6 +249,20 @@ vr_result vr__io_remove(const char *rel)
     return result;
 }
 
+vr_result vr__io_rmdir(const char *rel)
+{
+    const char *leaf;
+    vr_result result;
+    int dir = open_parent(rel, &leaf, &result);
+
+    if (dir < 0)
+        return result != VR_OK ? result : VR_ERR_IO;
+    if (unlinkat(dir, leaf, AT_REMOVEDIR) != 0)
+        result = errno == ENOTEMPTY || errno == EEXIST ? VR_ERR_INVALID_ARG : VR_ERR_IO;
+    close(dir);
+    return result;
+}
+
 void vr__io_commit(const char *rel)
 {
     const char *leaf;

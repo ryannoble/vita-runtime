@@ -463,7 +463,7 @@ vr_result vr_dir_create(const char *path)
     return result;
 }
 
-/* --- listing ------------------------------------------------------------ */
+/* --- listing and deleting folders --------------------------------------- */
 
 typedef struct {
     char *name;
@@ -518,8 +518,9 @@ static int hidden(const listed *item)
 }
 
 /* Recovers every file in folder rel that has a temporary or backup file.
- * Returns nonzero if there was any. */
-static int recover_listed(const char *rel, const listing *list)
+ * Returns nonzero if there was any. *failed keeps its value unless a
+ * recovery fails. */
+static int recover_listed(const char *rel, const listing *list, vr_result *failed)
 {
     char child[VR_MAX_PATH];
     size_t dir_len = strlen(rel);
@@ -539,7 +540,10 @@ static int recover_listed(const char *rel, const listing *list)
         memcpy(child + dir_len + 1, list->items[i].name, base);
         child[dir_len + 1 + base] = '\0';
         if (check_target(child) == VR_OK) {
-            (void)recover(child);
+            vr_result result = recover(child);
+
+            if (result != VR_OK)
+                *failed = result;
             found = 1;
         }
     }
@@ -551,6 +555,7 @@ vr_result vr_dir_list(const char *path, vr_dir_callback callback, void *user)
     char rel[VR_MAX_PATH];
     listing list = { NULL, 0, 0 };
     vr_result result;
+    vr_result ignored = VR_OK; /* a failed recovery does not stop a listing */
     size_t i;
 
     if (!callback || !normalize(path, rel))
@@ -564,7 +569,7 @@ vr_result vr_dir_list(const char *path, vr_dir_callback callback, void *user)
      * would be missing from the listing and might never be opened again. */
     if (result == VR_OK && g_writable[0] &&
         (!strcmp(rel, g_writable) || inside_writable(rel)) &&
-        recover_listed(rel, &list)) {
+        recover_listed(rel, &list, &ignored)) {
         free_listing(&list);
         result = vr__io_list(rel, collect, &list);
     }
@@ -584,5 +589,45 @@ vr_result vr_dir_list(const char *path, vr_dir_callback callback, void *user)
         }
     }
     free_listing(&list);
+    return result;
+}
+
+/* VR_OK if folder rel has no entries once its interrupted writes have been
+ * recovered, VR_ERR_INVALID_ARG if it has some. */
+static vr_result check_empty(const char *rel)
+{
+    listing list = { NULL, 0, 0 };
+    vr_result failed = VR_OK;
+    vr_result result = vr__io_list(rel, collect, &list);
+
+    if (result == VR_OK && recover_listed(rel, &list, &failed)) {
+        free_listing(&list);
+        result = failed != VR_OK ? failed : vr__io_list(rel, collect, &list);
+    }
+    if (result == VR_OK && list.count)
+        result = VR_ERR_INVALID_ARG;
+    free_listing(&list);
+    return result;
+}
+
+vr_result vr_dir_delete(const char *path)
+{
+    vr_result result;
+
+    fs_lock();
+    result = check_target(path);
+    if (result == VR_OK)
+        result = check_parents(path, 0);
+    /* Also restores a file that is waiting to get this name back. */
+    if (result == VR_OK)
+        result = check_dir(path, 0);
+    if (result == VR_OK)
+        result = check_empty(path);
+    if (result == VR_OK) {
+        result = vr__io_rmdir(path);
+        if (result == VR_OK)
+            vr__io_commit(path);
+    }
+    fs_unlock();
     return result;
 }

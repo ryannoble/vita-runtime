@@ -278,6 +278,29 @@ static void test_param_ranges(void)
     vr_sound_destroy(s);
 }
 
+/* The master volume is clamped like a voice's: NaN is silence, not a NaN that
+ * reaches the conversion to int16 (which the float-cast-overflow sanitizer
+ * reports). */
+static void test_master_range(void)
+{
+    static const struct {
+        float master;
+        int16_t expected;
+    } cases[] = {
+        { 2.0f, 1000 }, { -1.0f, 0 }, { INFINITY, 1000 }, { -INFINITY, 0 }, { NAN, 0 },
+    };
+    vr_sound *s = constant_sound(1000, 16, 48000);
+    size_t i;
+
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        vr_audio_set_master_volume(cases[i].master);
+        render_one(s, 1.0f, 0.0f, 0);
+        CHECK(g_out[0] == cases[i].expected && g_out[1] == cases[i].expected);
+    }
+    vr_audio_set_master_volume(1.0f);
+    vr_sound_destroy(s);
+}
+
 /* A looping sound shorter than one playback step wraps as often as needed. */
 static void test_short_loop_high_pitch(void)
 {
@@ -430,6 +453,7 @@ int main(void)
     test_stream();
     test_voice_position();
     test_param_ranges();
+    test_master_range();
     test_short_loop_high_pitch();
     test_voice_limit();
     test_wav();
