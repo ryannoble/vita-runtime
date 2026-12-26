@@ -278,6 +278,40 @@ static void test_param_ranges(void)
     vr_sound_destroy(s);
 }
 
+/* A looping sound shorter than one playback step wraps as often as needed. */
+static void test_short_loop_high_pitch(void)
+{
+    int16_t pcm[4] = { 100, 200, 300, 400 };
+    vr_sound_desc d = { 1, 48000, 4, pcm };
+    vr_sound *s = NULL;
+    vr_play_params p;
+    vr_voice v;
+    int i;
+
+    CHECK(vr_sound_create(&d, &s) == VR_OK);
+    vr_play_params_default(&p);
+    p.loop = 1;
+    p.pitch = 10.0f; /* frames 0, 10, 20, ... -> 0, 2, 0, 2 */
+    v = vr_audio_play(s, &p);
+    for (i = 0; i < 100; i++) {
+        vr_audio_render(g_out, 1);
+        CHECK(g_out[0] == (i & 1 ? 300 : 100));
+        CHECK(vr_voice_get_position_frames(v) == (i & 1 ? 0u : 2u));
+    }
+    vr_voice_stop(v);
+
+    /* Absurd and infinite pitches stay in range too. */
+    p.pitch = 1e30f;
+    v = vr_audio_play(s, &p);
+    vr_audio_render(g_out, 8);
+    CHECK(vr_voice_is_playing(v) && vr_voice_get_position_frames(v) < 4);
+    vr_voice_set_pitch(v, INFINITY);
+    vr_audio_render(g_out, 8);
+    CHECK(vr_voice_is_playing(v) && vr_voice_get_position_frames(v) < 4);
+    vr_voice_stop(v);
+    vr_sound_destroy(s);
+}
+
 static void test_voice_limit(void)
 {
     vr_audio_desc desc = { 48000, 2 };
@@ -396,6 +430,7 @@ int main(void)
     test_stream();
     test_voice_position();
     test_param_ranges();
+    test_short_loop_high_pitch();
     test_voice_limit();
     test_wav();
     vr_audio_shutdown();

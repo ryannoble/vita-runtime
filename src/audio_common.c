@@ -10,6 +10,7 @@
 #define MAX_VOICES   255
 #define STREAM_FRAMES 1024
 #define FP_ONE       4294967296.0 /* 32.32 fixed point */
+#define MAX_STEP     1048576.0    /* source frames per output frame */
 
 struct vr_sound {
     int      channels, sample_rate;
@@ -214,7 +215,9 @@ static int source_frame(voice *v, uint64_t idx, float lr[2])
 
 static void mix_voice(voice *v, float *acc, size_t frames)
 {
-    uint64_t step = (uint64_t)((double)v->pitch * v->sample_rate / g.rate * FP_ONE + 0.5);
+    double ratio = (double)v->pitch * v->sample_rate / g.rate;
+    /* Bounded so a huge or infinite pitch cannot overflow the fixed point. */
+    uint64_t step = (uint64_t)((ratio < MAX_STEP ? ratio : MAX_STEP) * FP_ONE + 0.5);
     float vol = v->volume * g.master;
     float gl = vol * (v->pan > 0.0f ? 1.0f - v->pan : 1.0f);
     float gr = vol * (v->pan < 0.0f ? 1.0f + v->pan : 1.0f);
@@ -236,8 +239,10 @@ static void mix_voice(voice *v, float *acc, size_t frames)
         acc[2 * f] += (a[0] + (b[0] - a[0]) * t) * gl;
         acc[2 * f + 1] += (a[1] + (b[1] - a[1]) * t) * gr;
         v->pos += step;
+        /* One step can span the sound several times. The test implies
+         * frames < 2^32, so the shift cannot overflow. */
         if (v->loop && v->sound && (v->pos >> 32) >= v->sound->frames)
-            v->pos -= (uint64_t)v->sound->frames << 32;
+            v->pos %= (uint64_t)v->sound->frames << 32;
     }
 }
 
