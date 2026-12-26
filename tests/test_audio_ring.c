@@ -253,7 +253,33 @@ static void test_loop(void)
 {
     test_loop_case(3);
     test_loop_case(5);
-    test_loop_case(1024); /* also exercises the stream's 1024-frame lookahead */
+    test_loop_case(1024); /* longer than one 512-frame mix block */
+}
+
+/* Stereo frames keep their channels, across the wrap, from a non-zero start. */
+static void test_stereo(void)
+{
+    vr_audio_desc ad = { 48000, 8 };
+    vr_audio_ring_desc d = { 2, 48000, 3 };
+    vr_audio_ring *ring = NULL;
+    int16_t pcm[6] = { 10, -10, 20, -20, 30, -30 };
+    vr_play_params p;
+    int i;
+
+    vr_audio_shutdown();
+    CHECK(vr_audio_init(&ad) == VR_OK);
+    CHECK(vr_audio_ring_create(&d, &ring) == VR_OK);
+    CHECK(vr_audio_ring_write(ring, 0, pcm, 3) == VR_OK);
+    CHECK(vr_audio_ring_set_play_cursor_frames(ring, 2) == VR_OK);
+    vr_play_params_default(&p);
+    p.loop = 1;
+    CHECK(vr_audio_ring_play(ring, &p) == VR_OK);
+    vr_audio_render(g_out, 7);
+    for (i = 0; i < 7; i++) {
+        int frame = (2 + i) % 3;
+        CHECK(g_out[2 * i] == pcm[2 * frame] && g_out[2 * i + 1] == pcm[2 * frame + 1]);
+    }
+    vr_audio_ring_destroy(ring);
 }
 
 static void test_cursor_and_seek(void)
@@ -365,21 +391,79 @@ static void test_live_refill(void)
     p.loop = 1;
     CHECK(vr_audio_ring_play(ring, &p) == VR_OK);
 
-    /* Consume up to, but not past, the stream's 1024-frame lookahead
-     * buffer, so frames 1024+ have not been prefetched yet. */
+    /* Play across several mix blocks, stopping just short of the frames
+     * about to be replaced. */
     vr_audio_render(g_out, 1023);
     CHECK(vr_audio_ring_get_play_cursor_frames(ring) == 1023);
 
     /* Overwrite frames 1024-1025 ahead of the cursor, before they're read. */
     CHECK(vr_audio_ring_write(ring, 1024, refill, 2) == VR_OK);
 
-    /* The next prefetch pulls the fresh data, so playback picks it up. */
+    /* Playback picks up the fresh data. */
     vr_audio_render(g_out, 2);
     CHECK(g_out[0] == 1023);
     CHECK(g_out[2] == 9000);
 
     vr_audio_ring_destroy(ring);
     free(pcm);
+}
+
+/* The documented guarantee: anything written at or ahead of the play cursor
+ * before the mixer gets there is heard, however close to the cursor. */
+static void test_write_at_cursor_case(size_t cap, int loop, size_t ahead, int use_lock)
+{
+    vr_audio_desc ad = { 48000, 8 };
+    vr_audio_ring_desc d = { 1, 48000, cap };
+    vr_audio_ring *ring = NULL;
+    int16_t pcm[8];
+    int16_t *seg1, *seg2;
+    size_t seg1_frames, seg2_frames, cursor, offset, i;
+    vr_play_params p;
+
+    for (i = 0; i < 8; i++)
+        pcm[i] = (int16_t)(1000 + (int)i);
+
+    vr_audio_shutdown();
+    CHECK(vr_audio_init(&ad) == VR_OK);
+    CHECK(vr_audio_ring_create(&d, &ring) == VR_OK);
+    vr_play_params_default(&p);
+    p.loop = loop;
+    CHECK(vr_audio_ring_play(ring, &p) == VR_OK);
+    vr_audio_render(g_out, 3); /* the ring is all silence so far */
+
+    cursor = vr_audio_ring_get_play_cursor_frames(ring);
+    CHECK(cursor == 3);
+    offset = cursor + ahead;
+    if (use_lock) {
+        CHECK(vr_audio_ring_lock(ring, offset, 8, &seg1, &seg1_frames, &seg2, &seg2_frames) ==
+              VR_OK);
+        CHECK(seg1_frames == 8 && seg2_frames == 0);
+        for (i = 0; i < 8; i++)
+            seg1[i] = pcm[i];
+        CHECK(vr_audio_ring_unlock(ring, 8) == VR_OK);
+    } else {
+        CHECK(vr_audio_ring_write(ring, offset, pcm, 8) == VR_OK);
+    }
+
+    vr_audio_render(g_out, ahead + 8);
+    for (i = 0; i < ahead; i++)
+        CHECK(g_out[2 * i] == 0);
+    for (i = 0; i < 8; i++)
+        CHECK(g_out[2 * (ahead + i)] == pcm[i]);
+
+    vr_audio_ring_destroy(ring);
+}
+
+static void test_write_at_cursor(void)
+{
+    int loop, use_lock;
+
+    for (loop = 0; loop <= 1; loop++)
+        for (use_lock = 0; use_lock <= 1; use_lock++) {
+            test_write_at_cursor_case(4096, loop, 0, use_lock);
+            test_write_at_cursor_case(4096, loop, 100, use_lock);
+            test_write_at_cursor_case(64, loop, 20, use_lock); /* a very small ring */
+        }
 }
 
 static void test_voice_and_3d_apply(void)
@@ -470,9 +554,11 @@ int main(void)
     test_write();
     test_one_shot();
     test_loop();
+    test_stereo();
     test_cursor_and_seek();
     test_pause_resume();
     test_live_refill();
+    test_write_at_cursor();
     test_voice_and_3d_apply();
     test_stop_and_destroy_while_playing();
 

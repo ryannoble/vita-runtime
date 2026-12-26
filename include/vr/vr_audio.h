@@ -50,6 +50,8 @@ size_t    vr_sound_frames(const vr_sound *sound);
 
 /* ---- Voices -------------------------------------------------------------------------- */
 
+/* Out-of-range volume and pan are clamped, both here when a voice starts and
+ * in vr_voice_set_volume/pan. NaN gives volume 0 and pan 0. */
 typedef struct {
     float volume; /* 0..1 */
     float pan;    /* -1 (left) .. 1 (right) */

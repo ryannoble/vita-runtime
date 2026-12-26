@@ -1,4 +1,5 @@
 /* Mixer and WAV decoding tests, using the host backend without a device. */
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -16,6 +17,16 @@ static int g_failures;
     } while (0)
 
 static int16_t g_out[4096 * 2];
+
+static size_t constant_fill(void *user, int16_t *frames, size_t frame_count)
+{
+    size_t i;
+
+    (void)user;
+    for (i = 0; i < frame_count; i++)
+        frames[i] = 1000;
+    return frame_count;
+}
 
 static vr_sound *constant_sound(int16_t value, size_t frames, int rate)
 {
@@ -212,6 +223,95 @@ static void test_voice_position(void)
     vr_voice_stop(sv);
 }
 
+/* Plays one frame of a constant mono sound and returns it in g_out[0..1]. */
+static void render_one(vr_sound *s, float volume, float pan, int stream_it)
+{
+    static const vr_stream_desc sd = { 1, 48000, constant_fill, NULL };
+    vr_play_params p;
+    vr_voice v;
+
+    vr_play_params_default(&p);
+    p.volume = volume;
+    p.pan = pan;
+    v = stream_it ? vr_audio_play_stream(&sd, &p) : vr_audio_play(s, &p);
+    CHECK(v != 0);
+    vr_audio_render(g_out, 1);
+    vr_voice_stop(v);
+}
+
+static void test_param_ranges(void)
+{
+    static const struct {
+        float volume, pan;
+        int16_t left, right;
+    } cases[] = {
+        { 2.0f, 0.0f, 1000, 1000 },      { -1.0f, 0.0f, 0, 0 },
+        { INFINITY, 0.0f, 1000, 1000 },  { -INFINITY, 0.0f, 0, 0 },
+        { NAN, 0.0f, 0, 0 },             { 1.0f, 2.0f, 0, 1000 },
+        { 1.0f, -2.0f, 1000, 0 },        { 1.0f, INFINITY, 0, 1000 },
+        { 1.0f, -INFINITY, 1000, 0 },    { 1.0f, NAN, 1000, 1000 },
+    };
+    vr_sound *s = constant_sound(1000, 16, 48000);
+    size_t i;
+    int stream_it;
+
+    for (stream_it = 0; stream_it <= 1; stream_it++)
+        for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+            render_one(s, cases[i].volume, cases[i].pan, stream_it);
+            if (g_out[0] != cases[i].left || g_out[1] != cases[i].right)
+                fprintf(stderr, "play case %d, stream %d: got %d %d\n", (int)i, stream_it,
+                        g_out[0], g_out[1]);
+            CHECK(g_out[0] == cases[i].left && g_out[1] == cases[i].right);
+        }
+
+    /* The setters clamp the same way. */
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        vr_voice v = vr_audio_play(s, NULL);
+        vr_voice_set_volume(v, cases[i].volume);
+        vr_voice_set_pan(v, cases[i].pan);
+        vr_audio_render(g_out, 1);
+        vr_voice_stop(v);
+        if (g_out[0] != cases[i].left || g_out[1] != cases[i].right)
+            fprintf(stderr, "set case %d: got %d %d\n", (int)i, g_out[0], g_out[1]);
+        CHECK(g_out[0] == cases[i].left && g_out[1] == cases[i].right);
+    }
+    vr_sound_destroy(s);
+}
+
+/* A looping sound shorter than one playback step wraps as often as needed. */
+static void test_short_loop_high_pitch(void)
+{
+    int16_t pcm[4] = { 100, 200, 300, 400 };
+    vr_sound_desc d = { 1, 48000, 4, pcm };
+    vr_sound *s = NULL;
+    vr_play_params p;
+    vr_voice v;
+    int i;
+
+    CHECK(vr_sound_create(&d, &s) == VR_OK);
+    vr_play_params_default(&p);
+    p.loop = 1;
+    p.pitch = 10.0f; /* frames 0, 10, 20, ... -> 0, 2, 0, 2 */
+    v = vr_audio_play(s, &p);
+    for (i = 0; i < 100; i++) {
+        vr_audio_render(g_out, 1);
+        CHECK(g_out[0] == (i & 1 ? 300 : 100));
+        CHECK(vr_voice_get_position_frames(v) == (i & 1 ? 0u : 2u));
+    }
+    vr_voice_stop(v);
+
+    /* Absurd and infinite pitches stay in range too. */
+    p.pitch = 1e30f;
+    v = vr_audio_play(s, &p);
+    vr_audio_render(g_out, 8);
+    CHECK(vr_voice_is_playing(v) && vr_voice_get_position_frames(v) < 4);
+    vr_voice_set_pitch(v, INFINITY);
+    vr_audio_render(g_out, 8);
+    CHECK(vr_voice_is_playing(v) && vr_voice_get_position_frames(v) < 4);
+    vr_voice_stop(v);
+    vr_sound_destroy(s);
+}
+
 static void test_voice_limit(void)
 {
     vr_audio_desc desc = { 48000, 2 };
@@ -329,6 +429,8 @@ int main(void)
     test_resample_and_clip();
     test_stream();
     test_voice_position();
+    test_param_ranges();
+    test_short_loop_high_pitch();
     test_voice_limit();
     test_wav();
     vr_audio_shutdown();

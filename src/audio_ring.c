@@ -1,5 +1,5 @@
 /* Generic circular PCM push-streaming helper, built on top of vr_audio's
- * stream voices. See include/vr/vr_audio_ring.h for the concurrency model. */
+ * stream voices (the mixer reads the ring directly). See include/vr/vr_audio_ring.h for the concurrency model. */
 
 #include <stdlib.h>
 #include <string.h>
@@ -13,15 +13,10 @@ struct vr_audio_ring {
     size_t   capacity_frames;
     int16_t *data;
 
-    /* Fields below are read by the vr_stream_fill callback (ring_fill),
-     * which always runs with vr__audio_lock already held by the mixer. They
-     * are only ever written while holding that same lock, giving a
-     * race-free, happens-before-ordered view between the producer thread
-     * and the audio thread. */
+    /* The mixer reads data directly while holding vr__audio_lock. The fields
+     * below are only written while holding that same lock. */
     vr_voice voice;        /* 0 when no stream is active */
     size_t   base_cursor;  /* ring index the active stream started reading from */
-    size_t   fill_pos;     /* frames ring_fill has produced for the active stream */
-    int      loop;         /* loop flag of the active stream */
     size_t   cursor;       /* resting cursor, valid while voice == 0 */
     vr_play_params params; /* last-used play params, for restarts */
 
@@ -33,31 +28,14 @@ struct vr_audio_ring {
     size_t lock_count;
 };
 
-static size_t ring_fill(void *user, int16_t *out, size_t frame_count)
+static vr_voice ring_start_voice(const vr_audio_ring *ring, size_t start,
+                                 const vr_play_params *params)
 {
-    vr_audio_ring *ring = user;
-    size_t ch = (size_t)ring->channels;
-    size_t cap = ring->capacity_frames;
-    size_t remaining = frame_count;
-    size_t produced = 0;
+    vr_stream_desc sd = { 0 };
 
-    if (!ring->loop) {
-        size_t total = cap - ring->base_cursor;
-        size_t left = ring->fill_pos < total ? total - ring->fill_pos : 0;
-        if (remaining > left)
-            remaining = left;
-    }
-    while (produced < remaining) {
-        size_t pos = (ring->base_cursor + ring->fill_pos) % cap;
-        size_t chunk = remaining - produced;
-        size_t to_end = cap - pos;
-        if (chunk > to_end)
-            chunk = to_end;
-        memcpy(out + produced * ch, ring->data + pos * ch, chunk * ch * sizeof(int16_t));
-        produced += chunk;
-        ring->fill_pos += chunk;
-    }
-    return produced;
+    sd.channels = ring->channels;
+    sd.sample_rate = ring->sample_rate;
+    return vr__audio_play_ring(ring->data, ring->capacity_frames, start, &sd, params);
 }
 
 vr_result vr_audio_ring_create(const vr_audio_ring_desc *desc, vr_audio_ring **out)
@@ -192,7 +170,6 @@ vr_result vr_audio_ring_play(vr_audio_ring *ring, const vr_play_params *params)
     vr_play_params p;
     vr_voice old, id;
     size_t cursor;
-    vr_stream_desc sd;
 
     if (!ring)
         return VR_ERR_INVALID_ARG;
@@ -215,16 +192,10 @@ vr_result vr_audio_ring_play(vr_audio_ring *ring, const vr_play_params *params)
     vr__audio_lock();
     ring->base_cursor = cursor;
     ring->cursor = cursor;
-    ring->fill_pos = 0;
-    ring->loop = p.loop != 0;
     ring->params = p;
     vr__audio_unlock();
 
-    sd.channels = ring->channels;
-    sd.sample_rate = ring->sample_rate;
-    sd.fill = ring_fill;
-    sd.user = ring;
-    id = vr_audio_play_stream(&sd, &p);
+    id = ring_start_voice(ring, cursor, &p);
     if (!id)
         return VR_ERR_NO_MEMORY;
 
@@ -316,7 +287,6 @@ vr_result vr_audio_ring_set_play_cursor_frames(vr_audio_ring *ring, size_t frame
 {
     vr_voice old, id;
     vr_play_params p;
-    vr_stream_desc sd;
     int was_playing;
 
     if (!ring || frame >= ring->capacity_frames)
@@ -341,16 +311,10 @@ vr_result vr_audio_ring_set_play_cursor_frames(vr_audio_ring *ring, size_t frame
     p = ring->params;
     ring->base_cursor = frame;
     ring->cursor = frame;
-    ring->fill_pos = 0;
-    ring->loop = p.loop != 0;
     ring->voice = 0;
     vr__audio_unlock();
 
-    sd.channels = ring->channels;
-    sd.sample_rate = ring->sample_rate;
-    sd.fill = ring_fill;
-    sd.user = ring;
-    id = vr_audio_play_stream(&sd, &p);
+    id = ring_start_voice(ring, frame, &p);
     if (!id)
         return VR_ERR_NO_MEMORY;
 

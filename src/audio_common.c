@@ -10,6 +10,7 @@
 #define MAX_VOICES   255
 #define STREAM_FRAMES 1024
 #define FP_ONE       4294967296.0 /* 32.32 fixed point */
+#define MAX_STEP     1048576.0    /* source frames per output frame */
 
 struct vr_sound {
     int      channels, sample_rate;
@@ -30,6 +31,9 @@ typedef struct {
     uint64_t       buf_first; /* absolute frame index of buf[0] */
     size_t         buf_count;
     int            ended;
+    /* Ring streams (see vr__audio_play_ring): no fill and no buf. */
+    const int16_t *ring;
+    size_t         ring_frames, ring_start;
 } voice;
 
 static struct {
@@ -53,6 +57,21 @@ static voice *lookup(vr_voice id)
     return v->active && v->generation == gen ? v : NULL;
 }
 
+/* NaN fails every comparison: it gives volume 0 and pan 0 (centre). */
+static float clamp_volume(float volume)
+{
+    return volume > 0.0f ? (volume < 1.0f ? volume : 1.0f) : 0.0f;
+}
+
+static float clamp_pan(float pan)
+{
+    if (pan > 1.0f)
+        return 1.0f;
+    if (pan < -1.0f)
+        return -1.0f;
+    return pan >= -1.0f ? pan : 0.0f;
+}
+
 static void release(voice *v)
 {
     free(v->buf);
@@ -60,10 +79,12 @@ static void release(voice *v)
     v->active = 0;
     v->sound = NULL;
     v->fill = NULL;
+    v->ring = NULL;
 }
 
-static vr_voice start_voice(vr_sound *sound, const vr_stream_desc *stream,
-                            const vr_play_params *params)
+/* One of sound or stream is set; ring is set only for a ring stream. */
+static vr_voice start_voice(vr_sound *sound, const vr_stream_desc *stream, const int16_t *ring,
+                            size_t ring_frames, size_t ring_start, const vr_play_params *params)
 {
     vr_play_params def;
     vr_voice id = 0;
@@ -81,9 +102,14 @@ static vr_voice start_voice(vr_sound *sound, const vr_stream_desc *stream,
         if (v->active)
             continue;
         if (stream) {
-            v->buf = malloc(STREAM_FRAMES * (size_t)stream->channels * sizeof(int16_t));
-            if (!v->buf)
-                break;
+            if (!ring) {
+                v->buf = malloc(STREAM_FRAMES * (size_t)stream->channels * sizeof(int16_t));
+                if (!v->buf)
+                    break;
+            }
+            v->ring = ring;
+            v->ring_frames = ring_frames;
+            v->ring_start = ring_start;
             v->fill = stream->fill;
             v->user = stream->user;
             v->channels = stream->channels;
@@ -100,9 +126,9 @@ static vr_voice start_voice(vr_sound *sound, const vr_stream_desc *stream,
         v->generation++;
         v->active = 1;
         v->paused = params->paused != 0;
-        v->loop = stream ? 0 : params->loop != 0;
-        v->volume = params->volume;
-        v->pan = params->pan;
+        v->loop = stream && !ring ? 0 : params->loop != 0;
+        v->volume = clamp_volume(params->volume);
+        v->pan = clamp_pan(params->pan);
         v->pitch = params->pitch;
         v->pos = 0;
         id = (vr_voice)(i + 1) | ((vr_voice)v->generation << 8);
@@ -165,9 +191,33 @@ static int stream_frame(voice *v, uint64_t idx, float lr[2])
     return 1;
 }
 
+/* Reads the caller's ring memory at mix time, so nothing is read ahead. */
+static int ring_frame(const voice *v, uint64_t idx, float lr[2])
+{
+    const int16_t *p;
+
+    if (!v->loop && idx >= v->ring_frames - v->ring_start)
+        return 0;
+    p = v->ring + (size_t)((v->ring_start + idx) % v->ring_frames) * (size_t)v->channels;
+    lr[0] = p[0];
+    lr[1] = v->channels == 2 ? p[1] : p[0];
+    return 1;
+}
+
+static int source_frame(voice *v, uint64_t idx, float lr[2])
+{
+    if (v->sound)
+        return sound_frame(v, idx, lr);
+    if (v->ring)
+        return ring_frame(v, idx, lr);
+    return stream_frame(v, idx, lr);
+}
+
 static void mix_voice(voice *v, float *acc, size_t frames)
 {
-    uint64_t step = (uint64_t)((double)v->pitch * v->sample_rate / g.rate * FP_ONE + 0.5);
+    double ratio = (double)v->pitch * v->sample_rate / g.rate;
+    /* Bounded so a huge or infinite pitch cannot overflow the fixed point. */
+    uint64_t step = (uint64_t)((ratio < MAX_STEP ? ratio : MAX_STEP) * FP_ONE + 0.5);
     float vol = v->volume * g.master;
     float gl = vol * (v->pan > 0.0f ? 1.0f - v->pan : 1.0f);
     float gr = vol * (v->pan < 0.0f ? 1.0f + v->pan : 1.0f);
@@ -177,21 +227,22 @@ static void mix_voice(voice *v, float *acc, size_t frames)
         uint64_t idx = v->pos >> 32;
         float t = (float)((double)(v->pos & 0xFFFFFFFFu) / FP_ONE);
         float a[2], b[2];
-        int ok = v->sound ? sound_frame(v, idx, a) : stream_frame(v, idx, a);
 
-        if (!ok) {
+        if (!source_frame(v, idx, a)) {
             release(v);
             return;
         }
-        if (!(v->sound ? sound_frame(v, idx + 1, b) : stream_frame(v, idx + 1, b))) {
+        if (!source_frame(v, idx + 1, b)) {
             b[0] = a[0];
             b[1] = a[1];
         }
         acc[2 * f] += (a[0] + (b[0] - a[0]) * t) * gl;
         acc[2 * f + 1] += (a[1] + (b[1] - a[1]) * t) * gr;
         v->pos += step;
+        /* One step can span the sound several times. The test implies
+         * frames < 2^32, so the shift cannot overflow. */
         if (v->loop && v->sound && (v->pos >> 32) >= v->sound->frames)
-            v->pos -= (uint64_t)v->sound->frames << 32;
+            v->pos %= (uint64_t)v->sound->frames << 32;
     }
 }
 
@@ -284,7 +335,7 @@ vr_voice vr_audio_play(vr_sound *sound, const vr_play_params *params)
 {
     if (!g.ready || !sound || !sound->frames)
         return 0;
-    return start_voice(sound, NULL, params);
+    return start_voice(sound, NULL, NULL, 0, 0, params);
 }
 
 vr_voice vr_audio_play_stream(const vr_stream_desc *desc, const vr_play_params *params)
@@ -292,7 +343,15 @@ vr_voice vr_audio_play_stream(const vr_stream_desc *desc, const vr_play_params *
     if (!g.ready || !desc || !desc->fill || (desc->channels != 1 && desc->channels != 2) ||
         desc->sample_rate <= 0)
         return 0;
-    return start_voice(NULL, desc, params);
+    return start_voice(NULL, desc, NULL, 0, 0, params);
+}
+
+vr_voice vr__audio_play_ring(const int16_t *data, size_t ring_frames, size_t start_frame,
+                             const vr_stream_desc *desc, const vr_play_params *params)
+{
+    if (!g.ready)
+        return 0;
+    return start_voice(NULL, desc, data, ring_frames, start_frame, params);
 }
 
 #define WITH_VOICE(id, body)                \
@@ -318,12 +377,12 @@ void vr_voice_set_paused(vr_voice id, int paused)
 
 void vr_voice_set_volume(vr_voice id, float volume)
 {
-    WITH_VOICE(id, v_->volume = volume);
+    WITH_VOICE(id, v_->volume = clamp_volume(volume));
 }
 
 void vr_voice_set_pan(vr_voice id, float pan)
 {
-    WITH_VOICE(id, v_->pan = pan < -1.0f ? -1.0f : (pan > 1.0f ? 1.0f : pan));
+    WITH_VOICE(id, v_->pan = clamp_pan(pan));
 }
 
 void vr_voice_set_pitch(vr_voice id, float pitch)
