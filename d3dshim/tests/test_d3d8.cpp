@@ -57,6 +57,19 @@ struct CVertex {
 };
 static const DWORD kCFVF = D3DFVF_XYZ | D3DFVF_DIFFUSE;
 
+struct UVVertex {
+    float x, y, z;
+    D3DCOLOR color;
+    float u, v;
+};
+static const DWORD kUVFVF = D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_TEX1;
+
+static void set_identity(D3DMATRIX *m)
+{
+    memset(m, 0, sizeof(*m));
+    m->_11 = m->_22 = m->_33 = m->_44 = 1.0f;
+}
+
 // Quad in D3D pixel convention: (-0.5, -0.5)..(x1 - 0.5, y1 - 0.5) covers
 // pixels [x0, x1) x [y0, y1) exactly, with texels centred on pixels.
 static void tl_quad(TLVertex v[4], float x0, float y0, float x1, float y1, D3DCOLOR c)
@@ -65,6 +78,28 @@ static void tl_quad(TLVertex v[4], float x0, float y0, float x1, float y1, D3DCO
     TLVertex q[4] = { { x0 + o, y0 + o, 0.5f, 1, c, 0, 0 }, { x1 + o, y0 + o, 0.5f, 1, c, 1, 0 },
                       { x0 + o, y1 + o, 0.5f, 1, c, 0, 1 }, { x1 + o, y1 + o, 0.5f, 1, c, 1, 1 } };
     memcpy(v, q, sizeof(q));
+}
+
+// 2x2 texture with a distinct color in each quadrant: red (top-left), green
+// (top-right), blue (bottom-left), white (bottom-right).
+static IDirect3DTexture8 *create_quadrant_texture(IDirect3DDevice8 *dev)
+{
+    IDirect3DTexture8 *tex = NULL;
+    D3DLOCKED_RECT lr;
+
+    if (dev->CreateTexture(2, 2, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &tex) != D3D_OK || !tex)
+        return NULL;
+    if (tex->LockRect(0, &lr, NULL, 0) != D3D_OK) {
+        tex->Release();
+        return NULL;
+    }
+    uint32_t *row0 = (uint32_t *)lr.pBits, *row1 = (uint32_t *)((uint8_t *)lr.pBits + lr.Pitch);
+    row0[0] = 0xFFFF0000u; // red
+    row0[1] = 0xFF00FF00u; // green
+    row1[0] = 0xFF0000FFu; // blue
+    row1[1] = 0xFFFFFFFFu; // white
+    tex->UnlockRect(0);
+    return tex;
 }
 
 static void test_clear_and_pretransformed(IDirect3DDevice8 *dev)
@@ -295,6 +330,237 @@ static void test_scaled_world_lighting(IDirect3DDevice8 *dev)
     // Huge light indices are rejected rather than overflowing.
     CHECK(dev->SetLight(0xFFFFFFFFu, &light) == D3DERR_INVALIDCALL);
     CHECK(dev->LightEnable(0xFFFFFFFFu, TRUE) == D3DERR_INVALIDCALL);
+}
+
+// D3DTS_TEXTURE0 translation and scale (D3DTTFF_COUNT2), on both a
+// pretransformed (XYZRHW) quad and an unlit (XYZ) quad.
+static void test_texture_transform_2d(IDirect3DDevice8 *dev)
+{
+    IDirect3DTexture8 *tex = create_quadrant_texture(dev);
+    D3DMATRIX m;
+    const float o = -0.5f;
+
+    if (!tex) {
+        CHECK(tex != NULL);
+        return;
+    }
+    dev->SetTexture(0, tex);
+    dev->SetRenderState(D3DRS_LIGHTING, FALSE);
+    dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+    dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+    dev->SetTextureStageState(0, D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_COUNT2);
+
+    // Translation: raw UVs cover only the texture's red (top-left) texel;
+    // the matrix shifts U by +0.5 into the green (top-right) texel.
+    dev->SetVertexShader(kTLFVF);
+    TLVertex tv[4] = { { 0 + o, 0 + o, 0.5f, 1, D3DCOLOR_XRGB(255, 255, 255), 0, 0 },
+                       { 32 + o, 0 + o, 0.5f, 1, D3DCOLOR_XRGB(255, 255, 255), 0.5f, 0 },
+                       { 0 + o, 24 + o, 0.5f, 1, D3DCOLOR_XRGB(255, 255, 255), 0, 0.5f },
+                       { 32 + o, 24 + o, 0.5f, 1, D3DCOLOR_XRGB(255, 255, 255), 0.5f, 0.5f } };
+    memset(&m, 0, sizeof(m));
+    m._11 = m._22 = m._44 = 1.0f;
+    m._31 = 0.5f;
+    dev->SetTransform(D3DTS_TEXTURE0, &m);
+    dev->Clear(0, NULL, D3DCLEAR_TARGET, 0, 1.0f, 0);
+    CHECK(dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, tv, sizeof(TLVertex)) == D3D_OK);
+    read_all();
+    CHECK(px_is(32, 12, 0, 255, 0));
+
+    // Scale: raw UVs cover the full 0..1 range; the matrix halves them so
+    // the whole quad lands in the red (top-left) texel.
+    TLVertex tv2[4] = { { 0 + o, 0 + o, 0.5f, 1, D3DCOLOR_XRGB(255, 255, 255), 0, 0 },
+                        { 32 + o, 0 + o, 0.5f, 1, D3DCOLOR_XRGB(255, 255, 255), 1, 0 },
+                        { 0 + o, 24 + o, 0.5f, 1, D3DCOLOR_XRGB(255, 255, 255), 0, 1 },
+                        { 32 + o, 24 + o, 0.5f, 1, D3DCOLOR_XRGB(255, 255, 255), 1, 1 } };
+    memset(&m, 0, sizeof(m));
+    m._11 = m._22 = 0.5f;
+    m._44 = 1.0f;
+    dev->SetTransform(D3DTS_TEXTURE0, &m);
+    dev->Clear(0, NULL, D3DCLEAR_TARGET, 0, 1.0f, 0);
+    CHECK(dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, tv2, sizeof(TLVertex)) == D3D_OK);
+    read_all();
+    CHECK(px_is(32, 12, 255, 0, 0));
+
+    // The same scale on an unlit (non-pretransformed) XYZ quad.
+    UVVertex uv[4] = { { -1, 1, 0.5f, D3DCOLOR_XRGB(255, 255, 255), 0, 0 },
+                       { 1, 1, 0.5f, D3DCOLOR_XRGB(255, 255, 255), 1, 0 },
+                       { -1, -1, 0.5f, D3DCOLOR_XRGB(255, 255, 255), 0, 1 },
+                       { 1, -1, 0.5f, D3DCOLOR_XRGB(255, 255, 255), 1, 1 } };
+    dev->SetVertexShader(kUVFVF);
+    dev->Clear(0, NULL, D3DCLEAR_TARGET, 0, 1.0f, 0);
+    CHECK(dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, uv, sizeof(UVVertex)) == D3D_OK);
+    read_all();
+    CHECK(px_is(32, 24, 255, 0, 0));
+
+    dev->SetTextureStageState(0, D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_DISABLE);
+    set_identity(&m);
+    dev->SetTransform(D3DTS_TEXTURE0, &m);
+    dev->SetTexture(0, NULL);
+    CHECK(tex->Release() == 0);
+}
+
+// D3DTTFF_COUNT3 | D3DTTFF_PROJECTED: the texture matrix produces a
+// constant divisor; dividing (or not) by it selects a different texel, so
+// checking the result also checks that the divide actually happened.
+static void test_texture_transform_projected(IDirect3DDevice8 *dev)
+{
+    IDirect3DTexture8 *tex = create_quadrant_texture(dev);
+    D3DMATRIX m;
+    const float o = -0.5f;
+
+    if (!tex) {
+        CHECK(tex != NULL);
+        return;
+    }
+    dev->SetTexture(0, tex);
+    dev->SetRenderState(D3DRS_LIGHTING, FALSE);
+    dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+    dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+    dev->SetTextureStageState(0, D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_COUNT3 | D3DTTFF_PROJECTED);
+    dev->SetVertexShader(kTLFVF);
+
+    // Raw UV (0.3, 0.3) at every corner: without the transform this alone
+    // selects the red texel. The matrix scales u/v by 2 (-> 0.6, 0.6) and
+    // sets the divisor (the 3rd, padded component) to 4; dividing gives
+    // (0.15, 0.15), back in the red texel. Skipping the divide would leave
+    // (0.6, 0.6), in the white texel instead.
+    TLVertex tv[4] = { { 0 + o, 0 + o, 0.5f, 1, D3DCOLOR_XRGB(255, 255, 255), 0.3f, 0.3f },
+                       { 32 + o, 0 + o, 0.5f, 1, D3DCOLOR_XRGB(255, 255, 255), 0.3f, 0.3f },
+                       { 0 + o, 24 + o, 0.5f, 1, D3DCOLOR_XRGB(255, 255, 255), 0.3f, 0.3f },
+                       { 32 + o, 24 + o, 0.5f, 1, D3DCOLOR_XRGB(255, 255, 255), 0.3f, 0.3f } };
+    memset(&m, 0, sizeof(m));
+    m._11 = m._22 = 2.0f;
+    m._33 = 4.0f;
+    m._44 = 1.0f;
+    dev->SetTransform(D3DTS_TEXTURE0, &m);
+    dev->Clear(0, NULL, D3DCLEAR_TARGET, 0, 1.0f, 0);
+    CHECK(dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, tv, sizeof(TLVertex)) == D3D_OK);
+    read_all();
+    CHECK(px_is(32, 12, 255, 0, 0));
+
+    dev->SetTextureStageState(0, D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_DISABLE);
+    set_identity(&m);
+    dev->SetTransform(D3DTS_TEXTURE0, &m);
+    dev->SetTexture(0, NULL);
+    CHECK(tex->Release() == 0);
+}
+
+// D3DTSS_TCI_CAMERASPACENORMAL, D3DTSS_TCI_CAMERASPACEPOSITION and
+// D3DTSS_TCI_CAMERASPACEREFLECTIONVECTOR, each combined with a bias/scale
+// D3DTS_TEXTURE0 matrix. World/view are identity here, so camera space is
+// object space. The reflection vector sub-test also runs lit (through
+// light_vertices rather than the unlit CPU path) and is followed by a
+// state block apply check.
+static void test_texgen_camera_space(IDirect3DDevice8 *dev)
+{
+    IDirect3DTexture8 *tex = create_quadrant_texture(dev);
+    D3DMATRIX m;
+
+    if (!tex) {
+        CHECK(tex != NULL);
+        return;
+    }
+    dev->SetTexture(0, tex);
+    dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+    dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+    dev->SetTextureStageState(0, D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_COUNT2);
+    dev->SetVertexShader(kLFVF);
+
+    // Bias/scale matrix mapping a [-1, 1] component into [0, 1]: u = x*0.5 + 0.5.
+    memset(&m, 0, sizeof(m));
+    m._11 = m._22 = 0.5f;
+    m._41 = m._42 = 0.5f;
+    m._44 = 1.0f;
+    dev->SetTransform(D3DTS_TEXTURE0, &m);
+
+    // TCI_CAMERASPACENORMAL, unlit: a flat quad with a single normal
+    // pointing diagonally (+x, -y) maps to u > 0.5, v < 0.5 -> green.
+    {
+        const float k = 0.70710678f;
+        const LVertex quad[4] = { { -1, 1, 0.5f, k, -k, 0 }, { 1, 1, 0.5f, k, -k, 0 },
+                                  { -1, -1, 0.5f, k, -k, 0 }, { 1, -1, 0.5f, k, -k, 0 } };
+        dev->SetRenderState(D3DRS_LIGHTING, FALSE);
+        dev->SetTextureStageState(0, D3DTSS_TEXCOORDINDEX, D3DTSS_TCI_CAMERASPACENORMAL);
+        dev->Clear(0, NULL, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER, 0, 1.0f, 0);
+        CHECK(dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, quad, sizeof(LVertex)) == D3D_OK);
+        read_all();
+        CHECK(px_is(32, 24, 0, 255, 0));
+    }
+
+    // TCI_CAMERASPACEPOSITION, unlit: position varies per corner, so each
+    // corner of the screen samples a different quadrant.
+    {
+        const LVertex quad[4] = { { -1, 1, 0.5f, 0, 0, 1 }, { 1, 1, 0.5f, 0, 0, 1 },
+                                  { -1, -1, 0.5f, 0, 0, 1 }, { 1, -1, 0.5f, 0, 0, 1 } };
+        memset(&m, 0, sizeof(m));
+        m._11 = m._22 = 0.25f;
+        m._41 = m._42 = 0.5f;
+        m._44 = 1.0f;
+        dev->SetTransform(D3DTS_TEXTURE0, &m);
+        dev->SetTextureStageState(0, D3DTSS_TEXCOORDINDEX, D3DTSS_TCI_CAMERASPACEPOSITION);
+        dev->Clear(0, NULL, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER, 0, 1.0f, 0);
+        CHECK(dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, quad, sizeof(LVertex)) == D3D_OK);
+        read_all();
+        CHECK(px_is(2, 2, 0, 0, 255));     // top-left: blue
+        CHECK(px_is(61, 2, 255, 255, 255)); // top-right: white
+        CHECK(px_is(2, 45, 255, 0, 0));     // bottom-left: red
+        CHECK(px_is(61, 45, 0, 255, 0));    // bottom-right: green
+    }
+
+    // TCI_CAMERASPACEREFLECTIONVECTOR, lit (goes through light_vertices):
+    // normal (0, 0, 1) for every corner, position varying per corner. Only
+    // the z component of v = normalize(position) is cancelled by the
+    // reflection, so r.x/r.y keep position's sign -> the same per-corner
+    // quadrant pattern as the position sub-test above.
+    {
+        const float bias_scale_11 = 0.5f;
+        const LVertex quad[4] = { { -1, 1, 0.5f, 0, 0, 1 }, { 1, 1, 0.5f, 0, 0, 1 },
+                                  { -1, -1, 0.5f, 0, 0, 1 }, { 1, -1, 0.5f, 0, 0, 1 } };
+        memset(&m, 0, sizeof(m));
+        m._11 = m._22 = bias_scale_11;
+        m._41 = m._42 = 0.5f;
+        m._44 = 1.0f;
+        dev->SetTransform(D3DTS_TEXTURE0, &m);
+        dev->SetTextureStageState(0, D3DTSS_TEXCOORDINDEX, D3DTSS_TCI_CAMERASPACEREFLECTIONVECTOR);
+        dev->SetRenderState(D3DRS_LIGHTING, TRUE);
+        dev->Clear(0, NULL, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER, 0, 1.0f, 0);
+        CHECK(dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, quad, sizeof(LVertex)) == D3D_OK);
+        read_all();
+        CHECK(px_is(2, 2, 0, 0, 255));     // top-left: blue
+        CHECK(px_is(61, 2, 255, 255, 255)); // top-right: white
+        CHECK(px_is(2, 45, 255, 0, 0));     // bottom-left: red
+        CHECK(px_is(61, 45, 0, 255, 0));    // bottom-right: green
+
+        // State block apply check: capture this configuration, disturb it,
+        // then restore it and confirm the same pattern reappears.
+        DWORD token = 0;
+        CHECK(dev->CreateStateBlock(D3DSBT_ALL, &token) == D3D_OK);
+
+        dev->SetTextureStageState(0, D3DTSS_TEXCOORDINDEX, D3DTSS_TCI_PASSTHRU);
+        D3DMATRIX idm;
+        set_identity(&idm);
+        dev->SetTransform(D3DTS_TEXTURE0, &idm);
+        dev->SetTextureStageState(0, D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_DISABLE);
+
+        CHECK(dev->ApplyStateBlock(token) == D3D_OK);
+        dev->Clear(0, NULL, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER, 0, 1.0f, 0);
+        CHECK(dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, quad, sizeof(LVertex)) == D3D_OK);
+        read_all();
+        CHECK(px_is(2, 2, 0, 0, 255));
+        CHECK(px_is(61, 2, 255, 255, 255));
+        CHECK(px_is(2, 45, 255, 0, 0));
+        CHECK(px_is(61, 45, 0, 255, 0));
+
+        CHECK(dev->DeleteStateBlock(token) == D3D_OK);
+    }
+
+    dev->SetRenderState(D3DRS_LIGHTING, FALSE);
+    dev->SetTextureStageState(0, D3DTSS_TEXCOORDINDEX, 0);
+    dev->SetTextureStageState(0, D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_DISABLE);
+    set_identity(&m);
+    dev->SetTransform(D3DTS_TEXTURE0, &m);
+    dev->SetTexture(0, NULL);
+    CHECK(tex->Release() == 0);
 }
 
 static void test_adapter_info(IDirect3D8 *d3d)
@@ -1173,6 +1439,9 @@ int main()
     test_lighting(dev);
     test_blend_weight_fvf(dev);
     test_scaled_world_lighting(dev);
+    test_texture_transform_2d(dev);
+    test_texture_transform_projected(dev);
+    test_texgen_camera_space(dev);
     test_surface_texture_level(dev);
     test_image_surface_and_copyrects(dev);
     test_state_block_record_and_apply(dev);
