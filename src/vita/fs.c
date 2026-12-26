@@ -180,6 +180,17 @@ vr_result vr__io_remove(const char *rel)
     return sceIoRemove(full) < 0 ? VR_ERR_IO : VR_OK;
 }
 
+/* What sceIoRmdir returns for a folder that is not empty is not documented,
+ * so every failure is VR_ERR_IO and fs_write.c looks before calling. */
+vr_result vr__io_rmdir(const char *rel)
+{
+    char full[VR_MAX_PATH];
+
+    if (!full_path(rel, full))
+        return VR_ERR_INVALID_ARG;
+    return sceIoRmdir(full) < 0 ? VR_ERR_IO : VR_OK;
+}
+
 void vr__io_commit(const char *rel)
 {
     char full[VR_MAX_PATH];
