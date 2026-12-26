@@ -26,6 +26,7 @@ add_library(vita_runtime
   src/shader_cache.c
   src/audio_common.c
   src/audio_3d.c
+  src/audio_ring.c
   src/${VR_BACKEND}/platform.c
   src/${VR_BACKEND}/gfx.c
   src/${VR_BACKEND}/audio.c
