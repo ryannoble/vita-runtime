@@ -2456,6 +2456,14 @@ bool map_op(DWORD op, vr_texture_op *out)
     }
 }
 
+// Whether a (non-disabled) stage op reads D3DTA_TEXTURE through either
+// argument. SELECTARG1/2 ignore the other one.
+bool reads_texture_arg(DWORD op, DWORD arg1, DWORD arg2)
+{
+    return (op != D3DTOP_SELECTARG2 && (arg1 & D3DTA_SELECTMASK) == D3DTA_TEXTURE) ||
+           (op != D3DTOP_SELECTARG1 && (arg2 & D3DTA_SELECTMASK) == D3DTA_TEXTURE);
+}
+
 vr_address map_address(DWORD a)
 {
     return a == D3DTADDRESS_MIRROR ? VR_ADDRESS_MIRROR :
@@ -2544,6 +2552,23 @@ void Device::build_state(const FvfInfo &f, vr_render_state *s, int coord_set[2])
         IDirect3DBaseTexture8 *t = textures_[st];
         vs->texture = t && t->GetType() == D3DRTYPE_TEXTURE ? static_cast<Texture *>(t)->handle()
                                                            : nullptr;
+        // With nothing bound, Direct3D does not sample: an op that reads the
+        // texture passes CURRENT through instead, separately for colour and
+        // alpha. (vr_gfx on its own would sample opaque white.)
+        if (!vs->texture) {
+            if (vs->color_op != VR_TOP_DISABLE &&
+                reads_texture_arg(tss_[st][D3DTSS_COLOROP], tss_[st][D3DTSS_COLORARG1],
+                                  tss_[st][D3DTSS_COLORARG2])) {
+                vs->color_op = VR_TOP_SELECT_ARG1;
+                vs->color_arg1 = VR_TARG_CURRENT;
+            }
+            if (vs->alpha_op != VR_TOP_DISABLE &&
+                reads_texture_arg(tss_[st][D3DTSS_ALPHAOP], tss_[st][D3DTSS_ALPHAARG1],
+                                  tss_[st][D3DTSS_ALPHAARG2])) {
+                vs->alpha_op = VR_TOP_SELECT_ARG1;
+                vs->alpha_arg1 = VR_TARG_CURRENT;
+            }
+        }
         vs->mag_filter = tss_[st][D3DTSS_MAGFILTER] == D3DTEXF_POINT ? VR_FILTER_NEAREST
                                                                       : VR_FILTER_LINEAR;
         vs->min_filter = tss_[st][D3DTSS_MINFILTER] == D3DTEXF_POINT ? VR_FILTER_NEAREST
