@@ -12,26 +12,34 @@ extern "C" {
 #endif
 
 /* Generic circular PCM push-streaming helper, built on top of vr_audio's
- * vr_audio_play_stream and voice controls. Engine- and game-agnostic: the
- * caller owns a fixed-size ring of interleaved int16 PCM and pushes new
- * audio into it (e.g. decoded network packets, a synthesized waveform)
- * ahead of the read ("play") cursor, while a background stream voice reads
- * behind it.
+ * stream voices. Engine- and game-agnostic: the caller owns a fixed-size ring
+ * of interleaved int16 PCM and pushes new audio into it (e.g. decoded network
+ * packets, a synthesized waveform) ahead of the read ("play") cursor, while a
+ * background stream voice reads behind it.
+ *
+ * What is heard: the mixer reads a frame from the ring when it mixes it and
+ * never reads ahead into a buffer of its own. Data written at or ahead of the
+ * play cursor (vr_audio_ring_get_play_cursor_frames) before the mixer reaches
+ * it is what plays.
+ *
+ * The mixer can run between reading the cursor and writing. With an audio
+ * device (the Vita, or SDL2 on the host) it runs on its own thread and
+ * advances the cursor a block at a time: 512 output frames, which is about
+ * 512 * pitch * sample_rate / output_rate ring frames. Frames it passed
+ * before a write completes keep what they played. So write at least one block
+ * ahead of the cursor, plus the time the write takes to happen. Without a
+ * device the cursor only moves inside vr_audio_render, so writing right at
+ * the cursor is safe between calls.
  *
  * Threading model: a single producer thread is expected to call the
  * mutating API (create/destroy/lock/unlock/write/play/stop/set_paused/
  * set_play_cursor_frames) for a given ring; none of it is safe to call
- * concurrently with itself from multiple threads. The audio backend (a
- * separate thread on the Vita, or vr_audio_render on the host) reads the
- * ring's PCM storage concurrently with the producer; this is safe by
- * construction as long as the producer only writes to regions at or ahead
- * of the current play cursor (vr_audio_ring_get_play_cursor_frames), since
- * the producer and the audio thread then never touch the same bytes at the
- * same time. vr_audio_ring_lock/unlock and vr_audio_ring_write copy PCM
- * without holding the audio mixer's lock (vr__audio_lock), so a caller may
- * take arbitrary time between lock and unlock; only the ring's small
- * bookkeeping fields (voice handle, cursors, lock state) are ever touched
- * under that lock, matching what the mixer's stream callback reads. */
+ * concurrently with itself from multiple threads. vr_audio_ring_write copies
+ * while holding the mixer's lock (vr__audio_lock), so the mixer sees either
+ * none or all of it. vr_audio_ring_lock/unlock does not hold that lock, so a
+ * caller may take arbitrary time between the two; if the mixer reaches the
+ * locked region in the meantime it may play a mix of old and new samples, so
+ * keep locked regions far enough ahead of the cursor. */
 
 typedef struct vr_audio_ring vr_audio_ring;
 
@@ -64,10 +72,8 @@ void vr_audio_ring_destroy(vr_audio_ring *ring);
  *
  * While locked: do not call vr_audio_ring_write, vr_audio_ring_destroy, or
  * vr_audio_ring_lock again on this ring until vr_audio_ring_unlock. Writing
- * into seg1/seg2 does not require vr__audio_lock: write only frames at or
- * ahead of the current play cursor, since the stream callback only reads
- * ring PCM while holding that lock and this ring never writes behind the
- * cursor through this path. */
+ * into seg1/seg2 does not require vr__audio_lock; write only frames ahead of
+ * the play cursor (see "What is heard" and "Threading model" above). */
 vr_result vr_audio_ring_lock(vr_audio_ring *ring, size_t offset_frames, size_t frame_count,
                              int16_t **seg1, size_t *seg1_frames, int16_t **seg2,
                              size_t *seg2_frames);
@@ -118,11 +124,10 @@ int vr_audio_ring_is_playing(const vr_audio_ring *ring);
  * stopped or finished. NULL-safe. */
 vr_voice vr_audio_ring_voice(const vr_audio_ring *ring);
 
-/* Returns the current read cursor in [0, capacity_frames). While actively
- * playing, this reflects frames actually mixed so far (not the stream's
- * internal lookahead buffer), so it is safe to use to decide how far ahead
- * of playback it is safe to write new PCM. 0 for NULL, stopped, or a
- * one-shot that has already ended. */
+/* Returns the current read cursor in [0, capacity_frames): the first frame
+ * the mixer has not finished with. Nothing from it onwards has been copied
+ * out of the ring, so see "What is heard" above for how to use it when
+ * writing. 0 for NULL, stopped, or a one-shot that has already ended. */
 size_t vr_audio_ring_get_play_cursor_frames(const vr_audio_ring *ring);
 
 /* Seeks the play cursor to frame (< capacity_frames). Works whether the
