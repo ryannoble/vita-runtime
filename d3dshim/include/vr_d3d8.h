@@ -611,6 +611,78 @@ typedef struct _D3DPRESENT_PARAMETERS_ {
 #define D3DFVF_TEXCOORDSIZE3(i) (D3DFVF_TEXTUREFORMAT3 << ((i) * 2 + 16))
 #define D3DFVF_TEXCOORDSIZE4(i) (D3DFVF_TEXTUREFORMAT4 << ((i) * 2 + 16))
 
+/* ---- State blocks ------------------------------------------------------------------------ */
+
+typedef enum _D3DSTATEBLOCKTYPE {
+    D3DSBT_ALL = 1,
+    D3DSBT_PIXELSTATE = 2,
+    D3DSBT_VERTEXSTATE = 3,
+    D3DSBT_FORCE_DWORD = 0x7fffffff
+} D3DSTATEBLOCKTYPE;
+
+/* ---- Vertex declarations (stream-0 fixed-function only; see CreateVertexShader) ----------- */
+
+#define D3DVSD_TOKENTYPESHIFT 29
+#define D3DVSD_TOKENTYPEMASK  (0x7u << D3DVSD_TOKENTYPESHIFT)
+
+#define D3DVSD_TOKEN_STREAM    1u
+#define D3DVSD_TOKEN_STREAMDATA 2u
+#define D3DVSD_TOKEN_SKIP      3u
+#define D3DVSD_TOKEN_CONSTMEM  4u
+#define D3DVSD_TOKEN_EXT       5u
+#define D3DVSD_TOKEN_END       7u
+
+#define D3DVSD_STREAMNUMBERSHIFT 0
+#define D3DVSD_STREAMNUMBERMASK  (0xFu << D3DVSD_STREAMNUMBERSHIFT)
+#define D3DVSD_VERTEXREGSHIFT    0
+#define D3DVSD_VERTEXREGMASK     (0x1Fu << D3DVSD_VERTEXREGSHIFT)
+#define D3DVSD_DATATYPESHIFT     16
+#define D3DVSD_DATATYPEMASK      (0xFu << D3DVSD_DATATYPESHIFT)
+#define D3DVSD_SKIPCOUNTSHIFT    0
+#define D3DVSD_SKIPCOUNTMASK     (0xFu << D3DVSD_SKIPCOUNTSHIFT)
+#define D3DVSD_CONSTCOUNTSHIFT   25
+#define D3DVSD_CONSTCOUNTMASK    (0xFu << D3DVSD_CONSTCOUNTSHIFT)
+#define D3DVSD_CONSTADDRESSSHIFT 0
+#define D3DVSD_CONSTADDRESSMASK  (0x7Fu << D3DVSD_CONSTADDRESSSHIFT)
+
+#define D3DVSD_STREAM(StreamNumber) \
+    ((DWORD)((D3DVSD_TOKEN_STREAM << D3DVSD_TOKENTYPESHIFT) | ((StreamNumber) & D3DVSD_STREAMNUMBERMASK)))
+#define D3DVSD_REG(VertexRegister, Type)                                                        \
+    ((DWORD)((D3DVSD_TOKEN_STREAMDATA << D3DVSD_TOKENTYPESHIFT) |                               \
+             (((DWORD)(Type) << D3DVSD_DATATYPESHIFT) & D3DVSD_DATATYPEMASK) |                   \
+             ((VertexRegister) & D3DVSD_VERTEXREGMASK)))
+#define D3DVSD_SKIP(count) \
+    ((DWORD)((D3DVSD_TOKEN_SKIP << D3DVSD_TOKENTYPESHIFT) | ((count) & D3DVSD_SKIPCOUNTMASK)))
+#define D3DVSD_CONST(Register, Count)                                                           \
+    ((DWORD)((D3DVSD_TOKEN_CONSTMEM << D3DVSD_TOKENTYPESHIFT) |                                 \
+             (((DWORD)(Count) << D3DVSD_CONSTCOUNTSHIFT) & D3DVSD_CONSTCOUNTMASK) |               \
+             ((Register) & D3DVSD_CONSTADDRESSMASK)))
+#define D3DVSD_END() ((DWORD)0xFFFFFFFFu)
+
+/* D3DVSDT_* data types, used with D3DVSD_REG(). */
+#define D3DVSDT_FLOAT1   0x00u
+#define D3DVSDT_FLOAT2   0x01u
+#define D3DVSDT_FLOAT3   0x02u
+#define D3DVSDT_FLOAT4   0x03u
+#define D3DVSDT_D3DCOLOR 0x04u
+
+/* D3DVSDE_* vertex registers, used with D3DVSD_REG(). Only stream 0 and these
+ * registers are accepted by CreateVertexShader (see d3dshim/README.md). */
+#define D3DVSDE_POSITION    0u
+#define D3DVSDE_BLENDWEIGHT 1u
+#define D3DVSDE_NORMAL      3u
+#define D3DVSDE_PSIZE       4u
+#define D3DVSDE_DIFFUSE     5u
+#define D3DVSDE_SPECULAR    6u
+#define D3DVSDE_TEXCOORD0   7u
+#define D3DVSDE_TEXCOORD1   8u
+#define D3DVSDE_TEXCOORD2   9u
+#define D3DVSDE_TEXCOORD3   10u
+#define D3DVSDE_TEXCOORD4   11u
+#define D3DVSDE_TEXCOORD5   12u
+#define D3DVSDE_TEXCOORD6   13u
+#define D3DVSDE_TEXCOORD7   14u
+
 /* ---- Device capabilities ---------------------------------------------------------------- */
 
 #define MAX_DEVICE_IDENTIFIER_STRING 512
@@ -957,6 +1029,13 @@ struct IDirect3DDevice8 : public IUnknown {
     virtual HRESULT GetTextureStageState(DWORD Stage, D3DTEXTURESTAGESTATETYPE Type, DWORD *pValue) = 0;
     virtual HRESULT SetTextureStageState(DWORD Stage, D3DTEXTURESTAGESTATETYPE Type, DWORD Value) = 0;
 
+    virtual HRESULT CreateStateBlock(D3DSTATEBLOCKTYPE Type, DWORD *pToken) = 0;
+    virtual HRESULT BeginStateBlock() = 0;
+    virtual HRESULT EndStateBlock(DWORD *pToken) = 0;
+    virtual HRESULT ApplyStateBlock(DWORD Token) = 0;
+    virtual HRESULT CaptureStateBlock(DWORD Token) = 0;
+    virtual HRESULT DeleteStateBlock(DWORD Token) = 0;
+
     virtual HRESULT DrawPrimitive(D3DPRIMITIVETYPE PrimitiveType, UINT StartVertex, UINT PrimitiveCount) = 0;
     virtual HRESULT DrawIndexedPrimitive(D3DPRIMITIVETYPE PrimitiveType, UINT minIndex, UINT NumVertices,
                                          UINT startIndex, UINT primCount) = 0;
@@ -968,9 +1047,17 @@ struct IDirect3DDevice8 : public IUnknown {
                                            const void *pVertexStreamZeroData,
                                            UINT VertexStreamZeroStride) = 0;
 
-    /* In Direct3D 8 a fixed-function "vertex shader" handle is an FVF code. */
+    /* In Direct3D 8 a fixed-function "vertex shader" handle is an FVF code,
+     * or (bit 0 set) a handle returned by CreateVertexShader for a stream-0
+     * vertex declaration with no bytecode; see d3dshim/README.md. */
     virtual HRESULT SetVertexShader(DWORD Handle) = 0;
     virtual HRESULT GetVertexShader(DWORD *pHandle) = 0;
+    virtual HRESULT CreateVertexShader(const DWORD *pDeclaration, const DWORD *pFunction, DWORD *pHandle,
+                                       DWORD Usage) = 0;
+    virtual HRESULT DeleteVertexShader(DWORD Handle) = 0;
+    virtual HRESULT SetVertexShaderConstant(DWORD Register, const void *pConstantData,
+                                            DWORD ConstantCount) = 0;
+    virtual HRESULT GetVertexShaderConstant(DWORD Register, void *pConstantData, DWORD ConstantCount) = 0;
     virtual HRESULT SetStreamSource(UINT StreamNumber, IDirect3DVertexBuffer8 *pStreamData, UINT Stride) = 0;
     virtual HRESULT GetStreamSource(UINT StreamNumber, IDirect3DVertexBuffer8 **ppStreamData,
                                     UINT *pStride) = 0;
