@@ -66,6 +66,8 @@ The scaling is a stretch. It does not preserve aspect ratio.
 | Render states | `ZENABLE`, `ZWRITEENABLE`, `ZFUNC`, `ZBIAS`, alpha test (`ALPHATESTENABLE`, `ALPHAFUNC`, `ALPHAREF`), alpha blending (`SRCBLEND`, `DESTBLEND` including `BOTHSRCALPHA` and `BOTHINVSRCALPHA`, `BLENDOP`), `CULLMODE`, `COLORWRITEENABLE`, `SPECULARENABLE`, `TEXTUREFACTOR`, linear fog, plus the lighting states below |
 | Clear | colour and depth, with optional rectangles clipped to the viewport |
 | Texture stages | two stages (see limits below): colour and alpha ops `DISABLE`, `SELECTARG1/2`, `MODULATE`, `MODULATE2X/4X`, `ADD`, `ADDSIGNED`, `ADDSIGNED2X`, `SUBTRACT`, `ADDSMOOTH`, `BLENDDIFFUSEALPHA`, `BLENDTEXTUREALPHA`, `BLENDFACTORALPHA`, `BLENDCURRENTALPHA`, `DOTPRODUCT3`; arguments `DIFFUSE`, `CURRENT`, `TEXTURE`, `TFACTOR`, `SPECULAR`, with `COMPLEMENT` and `ALPHAREPLICATE`; `TEXCOORDINDEX` (set index only); `ADDRESSU/V` wrap, mirror, clamp; point and linear mag/min/mip filters |
+| State blocks | `CreateStateBlock` (`D3DSBT_ALL`/`PIXELSTATE`/`VERTEXSTATE`), `BeginStateBlock`/`EndStateBlock`, `ApplyStateBlock`, `CaptureStateBlock`, `DeleteStateBlock` (see below) |
+| Vertex shaders (declaration-only) | `CreateVertexShader`/`DeleteVertexShader` for a stream-0, fixed-function vertex declaration (no bytecode); `SetVertexShaderConstant`/`GetVertexShaderConstant`, 96 float4 registers (see below) |
 
 ### Lighting
 
@@ -112,6 +114,73 @@ Counts follow Direct3D 8 (as checked by Wine's conformance tests):
   `GetRenderTarget` or `GetDepthStencilSurface` holds a reference on the
   device directly, like a texture or buffer.
 
+### State blocks
+
+`BeginStateBlock`/`EndStateBlock` record exactly the render states, texture
+stage states, transforms, viewport, material, lights (description and
+enable), vertex/pixel shader handle, bound textures (stages 0..7), stream 0
+vertex buffer and stride, and index buffer and base vertex index that are
+explicitly set between the two calls, without changing live device state
+while recording. `CreateStateBlock` instead snapshots a fixed subset of the
+*current* live state:
+
+- `D3DSBT_PIXELSTATE`: the render states `ZENABLE`, `FILLMODE`, `SHADEMODE`,
+  `ZWRITEENABLE`, `ALPHATESTENABLE`, `LASTPIXEL`, `SRCBLEND`, `DESTBLEND`,
+  `CULLMODE`, `ZFUNC`, `ZBIAS`, `ALPHAREF`, `ALPHAFUNC`, `DITHERENABLE`,
+  `ALPHABLENDENABLE`, `FOGENABLE`, `SPECULARENABLE`, `FOGCOLOR`,
+  `FOGTABLEMODE`, `FOGSTART`, `FOGEND`, `FOGDENSITY`, the stencil render
+  states, `TEXTUREFACTOR`, `WRAP0`..`WRAP7`, `COLORWRITEENABLE`, `BLENDOP`;
+  every texture stage state on every stage; the pixel shader handle; the
+  bound texture on every stage (0..7).
+- `D3DSBT_VERTEXSTATE`: the render states `LIGHTING`, `COLORVERTEX`,
+  `LOCALVIEWER`, `NORMALIZENORMALS`, the four `*MATERIALSOURCE` states,
+  `CLIPPING`, `CLIPPLANEENABLE`, `AMBIENT`, `FOGVERTEXMODE`,
+  `RANGEFOGENABLE`, `VERTEXBLEND`, `SOFTWAREVERTEXPROCESSING`,
+  `INDEXEDVERTEXBLENDENABLE`, the point size/scale/sprite states,
+  `MULTISAMPLEANTIALIAS`, `MULTISAMPLEMASK`, `PATCHEDGESTYLE`,
+  `PATCHSEGMENTS`, `TWEENFACTOR`, `POSITIONORDER`, `NORMALORDER`; the world,
+  view, projection and all 8 texture transforms; the material; every light's
+  description and enable flag; the viewport; the vertex shader handle
+  (FVF or declaration handle); the stream 0 vertex buffer, stride, index
+  buffer and base vertex index.
+- `D3DSBT_ALL`: both of the above, plus every remaining render state and
+  texture stage state slot.
+
+`ApplyStateBlock` writes every slot the block holds back to live device
+state (rebinding any captured texture, vertex buffer or index buffer).
+`CaptureStateBlock` does the opposite: it refreshes the block's own slots
+from current live state, without adding or removing slots. `DeleteStateBlock`
+frees the token and releases any resources the block was holding; so does
+destroying the device while blocks still exist. A block captured, applied or
+deleted while a `BeginStateBlock`/`EndStateBlock` recording is in progress
+fails with `D3DERR_INVALIDCALL`, as does ending or capturing when not
+recording, beginning while already recording, or any of the token-based
+calls with an unknown token.
+
+### Declaration-only vertex shaders
+
+`CreateVertexShader` accepts a stream-0, fixed-function vertex declaration
+(`D3DVSD_STREAM(0)`, one or more `D3DVSD_REG(register, type)`, optional
+`D3DVSD_SKIP`/`D3DVSD_CONST` tokens, terminated by `D3DVSD_END()`) and turns
+it into an FVF code, following the same mapping `SetVertexShader` already
+applies to raw FVF codes: `D3DVSDE_POSITION` (`FLOAT3`/`FLOAT4` ->
+`D3DFVF_XYZ`/`XYZRHW`), `D3DVSDE_BLENDWEIGHT` (`FLOAT1`..`FLOAT4` ->
+`XYZB1`..`XYZB4`), `D3DVSDE_NORMAL` (`FLOAT3`), `D3DVSDE_PSIZE` (`FLOAT1`),
+`D3DVSDE_DIFFUSE`/`SPECULAR` (`D3DCOLOR`), and `D3DVSDE_TEXCOORD0`..`7`
+(`FLOAT1`..`FLOAT4`, which must be a contiguous run starting at texcoord
+set 0). The resulting handle has bit 0 set (no FVF has that bit) and is used
+exactly like an FVF with `SetVertexShader`; `GetVertexShader` returns this
+handle, not the FVF it decoded to. `DeleteVertexShader` frees it. A non-null
+`pFunction` (shader bytecode), a non-zero stream, `D3DVSD_TOKEN_EXT`, or any
+other unsupported register/type combination fails with `D3DERR_INVALIDCALL`
+(bytecode also logs the one-time "programmable vertex shaders" warning).
+
+`SetVertexShaderConstant`/`GetVertexShaderConstant` store 96 `float[4]`
+registers, zeroed at device creation; `Register + ConstantCount` must not
+exceed 96. Nothing in the fixed-function pipeline reads them yet, since
+declaration-only vertex shaders have no bytecode to reference a register
+from; they are plain storage for now.
+
 ## Not supported yet
 
 Items marked "warns" log a one-time warning through `vr_log` at `VR_LOG_WARN`
@@ -121,7 +190,7 @@ silently ignored.
 
 | Feature | Behavior |
 | ------- | -------- |
-| Programmable vertex shaders | `SetVertexShader` with a non-FVF handle warns and returns `D3DERR_INVALIDCALL` |
+| Programmable vertex shaders | Declaration-only vertex shaders (see above) work. `CreateVertexShader` with a non-null `pFunction` (bytecode), and `SetVertexShader` with a handle that is neither an FVF nor a declaration-only handle, warn and return `D3DERR_INVALIDCALL` |
 | Pixel shaders | `SetPixelShader` with a nonzero handle warns and returns `D3DERR_INVALIDCALL` |
 | Vertex streams other than 0 | warns, returns `D3DERR_INVALIDCALL` |
 | More than two texture stages | stages after the second are dropped; warns. Textures can still be set on stages 2..7 |

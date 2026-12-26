@@ -6,7 +6,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <map>
 #include <new>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "vr_d3d8.h"
@@ -754,6 +757,117 @@ bool decode_fvf(DWORD fvf, FvfInfo *f)
     return true;
 }
 
+// Decodes a stream-0, declaration-only vertex format (see CreateVertexShader
+// in d3dshim/README.md) into an FVF code. Returns D3DERR_INVALIDCALL for a
+// non-zero stream, D3DVSD_TOKEN_EXT (which implies bytecode), a missing
+// D3DVSD_END(), or any register/type combination this shim does not support.
+HRESULT decode_vertex_declaration(const DWORD *decl, DWORD *out_fvf)
+{
+    const size_t kMaxTokens = 4096; // bound the scan; a missing D3DVSD_END() is a caller bug
+    DWORD fvf = 0;
+    int tex_count = 0;
+    bool seen_tex[8] = {};
+    bool ended = false;
+
+    for (size_t i = 0; i < kMaxTokens; i++) {
+        DWORD tok = decl[i];
+        if (tok == D3DVSD_END()) {
+            ended = true;
+            break;
+        }
+        DWORD type = (tok & D3DVSD_TOKENTYPEMASK) >> D3DVSD_TOKENTYPESHIFT;
+        switch (type) {
+        case D3DVSD_TOKEN_STREAM:
+            if ((tok & D3DVSD_STREAMNUMBERMASK) != 0)
+                return D3DERR_INVALIDCALL; // only stream 0 is supported
+            break;
+        case D3DVSD_TOKEN_STREAMDATA: {
+            DWORD reg = tok & D3DVSD_VERTEXREGMASK;
+            DWORD dtype = (tok & D3DVSD_DATATYPEMASK) >> D3DVSD_DATATYPESHIFT;
+            switch (reg) {
+            case D3DVSDE_POSITION:
+                if (dtype == D3DVSDT_FLOAT3)
+                    fvf = (fvf & ~(DWORD)D3DFVF_POSITION_MASK) | D3DFVF_XYZ;
+                else if (dtype == D3DVSDT_FLOAT4)
+                    fvf = (fvf & ~(DWORD)D3DFVF_POSITION_MASK) | D3DFVF_XYZRHW;
+                else
+                    return D3DERR_INVALIDCALL;
+                break;
+            case D3DVSDE_BLENDWEIGHT: {
+                static const DWORD kBlend[4] = { D3DFVF_XYZB1, D3DFVF_XYZB2, D3DFVF_XYZB3,
+                                                 D3DFVF_XYZB4 };
+                if (dtype > D3DVSDT_FLOAT4)
+                    return D3DERR_INVALIDCALL;
+                fvf = (fvf & ~(DWORD)D3DFVF_POSITION_MASK) | kBlend[dtype];
+                break;
+            }
+            case D3DVSDE_NORMAL:
+                if (dtype != D3DVSDT_FLOAT3)
+                    return D3DERR_INVALIDCALL;
+                fvf |= D3DFVF_NORMAL;
+                break;
+            case D3DVSDE_PSIZE:
+                if (dtype != D3DVSDT_FLOAT1)
+                    return D3DERR_INVALIDCALL;
+                fvf |= D3DFVF_PSIZE;
+                break;
+            case D3DVSDE_DIFFUSE:
+                if (dtype != D3DVSDT_D3DCOLOR)
+                    return D3DERR_INVALIDCALL;
+                fvf |= D3DFVF_DIFFUSE;
+                break;
+            case D3DVSDE_SPECULAR:
+                if (dtype != D3DVSDT_D3DCOLOR)
+                    return D3DERR_INVALIDCALL;
+                fvf |= D3DFVF_SPECULAR;
+                break;
+            default:
+                if (reg >= D3DVSDE_TEXCOORD0 && reg <= D3DVSDE_TEXCOORD7) {
+                    int idx = (int)(reg - D3DVSDE_TEXCOORD0);
+                    DWORD fmt;
+                    switch (dtype) {
+                    case D3DVSDT_FLOAT1: fmt = D3DFVF_TEXTUREFORMAT1; break;
+                    case D3DVSDT_FLOAT2: fmt = D3DFVF_TEXTUREFORMAT2; break;
+                    case D3DVSDT_FLOAT3: fmt = D3DFVF_TEXTUREFORMAT3; break;
+                    case D3DVSDT_FLOAT4: fmt = D3DFVF_TEXTUREFORMAT4; break;
+                    default: return D3DERR_INVALIDCALL;
+                    }
+                    if (!seen_tex[idx]) {
+                        seen_tex[idx] = true;
+                        tex_count++;
+                    }
+                    fvf |= fmt << (idx * 2 + 16);
+                } else {
+                    return D3DERR_INVALIDCALL;
+                }
+            }
+            break;
+        }
+        case D3DVSD_TOKEN_SKIP:
+            break; // affects only the destination vertex layout, not the FVF
+        case D3DVSD_TOKEN_CONSTMEM:
+            // Count float4 constants are embedded inline in the token stream.
+            i += (size_t)((tok & D3DVSD_CONSTCOUNTMASK) >> D3DVSD_CONSTCOUNTSHIFT) * 4;
+            break;
+        default:
+            return D3DERR_INVALIDCALL; // D3DVSD_TOKEN_EXT and anything else need bytecode
+        }
+    }
+    if (!ended)
+        return D3DERR_INVALIDCALL;
+    for (int t = 0; t < tex_count; t++)
+        if (!seen_tex[t])
+            return D3DERR_INVALIDCALL; // texcoord sets must be contiguous from 0
+    if (!(fvf & D3DFVF_POSITION_MASK))
+        return D3DERR_INVALIDCALL; // POSITION is required
+    fvf |= ((DWORD)tex_count << D3DFVF_TEXCOUNT_SHIFT) & D3DFVF_TEXCOUNT_MASK;
+    FvfInfo check;
+    if (!decode_fvf(fvf, &check))
+        return D3DERR_INVALIDCALL;
+    *out_fvf = fvf;
+    return D3D_OK;
+}
+
 vr_attr_type float_type(int n)
 {
     return n == 1 ? VR_ATTR_FLOAT1 : n == 2 ? VR_ATTR_FLOAT2 : n == 3 ? VR_ATTR_FLOAT3 : VR_ATTR_FLOAT4;
@@ -771,6 +885,77 @@ struct LitVertex {
     float   x, y, z;
     uint8_t c0[4], c1[4]; /* RGBA */
     float   t0[2], t1[2];
+};
+
+class Texture;
+class VertexBuffer;
+class IndexBuffer;
+
+// ---- State blocks ---------------------------------------------------------------------
+//
+// A state block records a subset of device state, either explicitly (the
+// slots touched between BeginStateBlock/EndStateBlock) or by snapshotting
+// CreateStateBlock's chosen subset of live state. Every "has_*"/presence
+// marker (a bool flag, or simply being present as a key in a map) says
+// whether that slot is part of the block; ApplyStateBlock/CaptureStateBlock
+// only ever touch slots that are part of the block. Bound resources
+// (textures, the stream 0 vertex buffer, the index buffer) are bind()ed for
+// as long as the block holds them, independently of the device's own live
+// binding, and are unbind()ed by DeleteStateBlock or ~Device.
+struct StateBlockData {
+    std::unordered_map<DWORD, DWORD>                rs;   // D3DRENDERSTATETYPE -> value
+    std::map<std::pair<DWORD, DWORD>, DWORD>         tss;  // (stage, type) -> value
+    std::unordered_map<DWORD, D3DMATRIX>             transforms; // D3DTRANSFORMSTATETYPE -> matrix
+    std::unordered_map<DWORD, D3DLIGHT8>             lights;       // index -> light
+    std::unordered_map<DWORD, bool>                  light_enable; // index -> enabled
+
+    bool         has_viewport = false;
+    D3DVIEWPORT8 viewport = {};
+    bool         has_material = false;
+    D3DMATERIAL8 material = {};
+    bool         has_vertex_shader = false;
+    DWORD        vertex_shader = 0;
+    bool         has_pixel_shader = false;
+    DWORD        pixel_shader = 0;
+
+    bool    has_texture[kStages] = {};
+    Texture *textures[kStages] = {};
+
+    bool          has_stream0 = false;
+    VertexBuffer *stream0 = nullptr;
+    UINT          stream0_stride = 0;
+
+    bool         has_indices = false;
+    IndexBuffer *indices = nullptr;
+    UINT         base_vertex_index = 0;
+};
+
+// Render states captured by D3DSBT_PIXELSTATE: everything affecting the
+// fragment/blend stage. See d3dshim/README.md for the full partition.
+const D3DRENDERSTATETYPE kPixelRenderStates[] = {
+    D3DRS_ZENABLE, D3DRS_FILLMODE, D3DRS_SHADEMODE, D3DRS_ZWRITEENABLE, D3DRS_ALPHATESTENABLE,
+    D3DRS_LASTPIXEL, D3DRS_SRCBLEND, D3DRS_DESTBLEND, D3DRS_CULLMODE, D3DRS_ZFUNC, D3DRS_ZBIAS,
+    D3DRS_ALPHAREF, D3DRS_ALPHAFUNC, D3DRS_DITHERENABLE, D3DRS_ALPHABLENDENABLE, D3DRS_FOGENABLE,
+    D3DRS_SPECULARENABLE, D3DRS_FOGCOLOR, D3DRS_FOGTABLEMODE, D3DRS_FOGSTART, D3DRS_FOGEND,
+    D3DRS_FOGDENSITY, D3DRS_STENCILENABLE, D3DRS_STENCILFAIL, D3DRS_STENCILZFAIL, D3DRS_STENCILPASS,
+    D3DRS_STENCILFUNC, D3DRS_STENCILREF, D3DRS_STENCILMASK, D3DRS_STENCILWRITEMASK,
+    D3DRS_TEXTUREFACTOR, D3DRS_WRAP0, D3DRS_WRAP1, D3DRS_WRAP2, D3DRS_WRAP3, D3DRS_WRAP4,
+    D3DRS_WRAP5, D3DRS_WRAP6, D3DRS_WRAP7, D3DRS_COLORWRITEENABLE, D3DRS_BLENDOP,
+};
+
+// Render states captured by D3DSBT_VERTEXSTATE: everything affecting the
+// vertex pipeline (transforms, lighting, material sourcing, point/vertex
+// blending). See d3dshim/README.md for the full partition.
+const D3DRENDERSTATETYPE kVertexRenderStates[] = {
+    D3DRS_LIGHTING, D3DRS_COLORVERTEX, D3DRS_LOCALVIEWER, D3DRS_NORMALIZENORMALS,
+    D3DRS_DIFFUSEMATERIALSOURCE, D3DRS_SPECULARMATERIALSOURCE, D3DRS_AMBIENTMATERIALSOURCE,
+    D3DRS_EMISSIVEMATERIALSOURCE, D3DRS_CLIPPING, D3DRS_CLIPPLANEENABLE, D3DRS_AMBIENT,
+    D3DRS_FOGVERTEXMODE, D3DRS_RANGEFOGENABLE, D3DRS_VERTEXBLEND, D3DRS_SOFTWAREVERTEXPROCESSING,
+    D3DRS_INDEXEDVERTEXBLENDENABLE, D3DRS_POINTSIZE, D3DRS_POINTSIZE_MIN, D3DRS_POINTSIZE_MAX,
+    D3DRS_POINTSCALEENABLE, D3DRS_POINTSCALE_A, D3DRS_POINTSCALE_B, D3DRS_POINTSCALE_C,
+    D3DRS_POINTSPRITEENABLE, D3DRS_MULTISAMPLEANTIALIAS, D3DRS_MULTISAMPLEMASK,
+    D3DRS_PATCHEDGESTYLE, D3DRS_PATCHSEGMENTS, D3DRS_TWEENFACTOR, D3DRS_POSITIONORDER,
+    D3DRS_NORMALORDER,
 };
 
 class Direct3D;
@@ -982,6 +1167,10 @@ public:
         D3DMATRIX *dst = transform(s);
         if (!dst || !m)
             return D3DERR_INVALIDCALL;
+        if (recording_) {
+            scratch_.transforms[(DWORD)s] = *m;
+            return D3D_OK;
+        }
         *dst = *m;
         return D3D_OK;
     }
@@ -998,6 +1187,17 @@ public:
         D3DMATRIX *dst = transform(s);
         if (!dst || !m)
             return D3DERR_INVALIDCALL;
+        if (recording_) {
+            // Compose against whatever this block already recorded for the
+            // state, or the live value otherwise; the live transform is
+            // never touched while recording.
+            auto it = scratch_.transforms.find((DWORD)s);
+            D3DMATRIX cur = it != scratch_.transforms.end() ? it->second : *dst;
+            D3DMATRIX result;
+            multiply(*m, cur, &result);
+            scratch_.transforms[(DWORD)s] = result;
+            return D3D_OK;
+        }
         multiply(*m, *dst, dst);
         return D3D_OK;
     }
@@ -1006,6 +1206,11 @@ public:
     {
         if (!v)
             return D3DERR_INVALIDCALL;
+        if (recording_) {
+            scratch_.viewport = *v;
+            scratch_.has_viewport = true;
+            return D3D_OK;
+        }
         vp_ = *v;
         apply_viewport((LONG)v->X, (LONG)v->Y, (LONG)v->Width, (LONG)v->Height, v->MinZ, v->MaxZ);
         return D3D_OK;
@@ -1022,6 +1227,11 @@ public:
     {
         if (!m)
             return D3DERR_INVALIDCALL;
+        if (recording_) {
+            scratch_.material = *m;
+            scratch_.has_material = true;
+            return D3D_OK;
+        }
         material_ = *m;
         return D3D_OK;
     }
@@ -1037,8 +1247,11 @@ public:
     {
         if (!l || i >= kMaxLights)
             return D3DERR_INVALIDCALL;
-        if (i >= lights_.size())
-            lights_.resize(i + 1, Light{ default_light(), false });
+        if (recording_) {
+            scratch_.lights[i] = *l;
+            return D3D_OK;
+        }
+        ensure_light_slot(i);
         lights_[i].desc = *l;
         return D3D_OK;
     }
@@ -1053,8 +1266,11 @@ public:
     {
         if (i >= kMaxLights)
             return D3DERR_INVALIDCALL;
-        if (i >= lights_.size())
-            lights_.resize(i + 1, Light{ default_light(), false });
+        if (recording_) {
+            scratch_.light_enable[i] = enable != 0;
+            return D3D_OK;
+        }
+        ensure_light_slot(i);
         lights_[i].enabled = enable != 0;
         return D3D_OK;
     }
@@ -1070,6 +1286,10 @@ public:
     {
         if ((unsigned)s >= 256)
             return D3DERR_INVALIDCALL;
+        if (recording_) {
+            scratch_.rs[(DWORD)s] = v;
+            return D3D_OK;
+        }
         rs_[s] = v;
         return D3D_OK;
     }
@@ -1095,6 +1315,23 @@ public:
         if (stage >= (DWORD)kStages)
             return D3DERR_INVALIDCALL;
         Texture *tex = static_cast<Texture *>(t); /* the shim creates every texture */
+        if (recording_) {
+            if (scratch_.has_texture[stage]) {
+                if (scratch_.textures[stage] != tex) {
+                    if (tex)
+                        tex->bind();
+                    if (scratch_.textures[stage])
+                        scratch_.textures[stage]->unbind();
+                    scratch_.textures[stage] = tex;
+                }
+            } else {
+                if (tex)
+                    tex->bind();
+                scratch_.textures[stage] = tex;
+                scratch_.has_texture[stage] = true;
+            }
+            return D3D_OK;
+        }
         if (tex)
             tex->bind();
         if (textures_[stage])
@@ -1113,7 +1350,75 @@ public:
     {
         if (stage >= (DWORD)kStages || (unsigned)type >= 32)
             return D3DERR_INVALIDCALL;
+        if (recording_) {
+            scratch_.tss[{ stage, (DWORD)type }] = v;
+            return D3D_OK;
+        }
         tss_[stage][type] = v;
+        return D3D_OK;
+    }
+
+    HRESULT CreateStateBlock(D3DSTATEBLOCKTYPE type, DWORD *out_token) override
+    {
+        if (recording_ || !out_token)
+            return D3DERR_INVALIDCALL;
+        if (type != D3DSBT_ALL && type != D3DSBT_PIXELSTATE && type != D3DSBT_VERTEXSTATE)
+            return D3DERR_INVALIDCALL;
+        StateBlockData b;
+        capture_live(type, &b);
+        DWORD token = next_sb_token_++;
+        state_blocks_.emplace(token, std::move(b));
+        *out_token = token;
+        return D3D_OK;
+    }
+    HRESULT BeginStateBlock() override
+    {
+        if (recording_)
+            return D3DERR_INVALIDCALL;
+        scratch_ = StateBlockData();
+        recording_ = true;
+        return D3D_OK;
+    }
+    HRESULT EndStateBlock(DWORD *out_token) override
+    {
+        if (!recording_ || !out_token)
+            return D3DERR_INVALIDCALL;
+        DWORD token = next_sb_token_++;
+        state_blocks_.emplace(token, std::move(scratch_));
+        scratch_ = StateBlockData();
+        recording_ = false;
+        *out_token = token;
+        return D3D_OK;
+    }
+    HRESULT ApplyStateBlock(DWORD token) override
+    {
+        if (recording_)
+            return D3DERR_INVALIDCALL;
+        auto it = state_blocks_.find(token);
+        if (it == state_blocks_.end())
+            return D3DERR_INVALIDCALL;
+        apply_state_block(it->second);
+        return D3D_OK;
+    }
+    HRESULT CaptureStateBlock(DWORD token) override
+    {
+        if (recording_)
+            return D3DERR_INVALIDCALL;
+        auto it = state_blocks_.find(token);
+        if (it == state_blocks_.end())
+            return D3DERR_INVALIDCALL;
+        capture_state_block(&it->second);
+        return D3D_OK;
+    }
+    HRESULT DeleteStateBlock(DWORD token) override
+    {
+        if (recording_)
+            return D3DERR_INVALIDCALL;
+        auto it = state_blocks_.find(token);
+        if (it == state_blocks_.end())
+            return D3DERR_INVALIDCALL;
+        unbind_state_block(it->second);
+        state_blocks_.erase(it);
         return D3D_OK;
     }
 
@@ -1163,20 +1468,73 @@ public:
 
     HRESULT SetVertexShader(DWORD handle) override
     {
-        FvfInfo f;
-        // Programmable shader handles have bit 0 set, which no FVF has.
-        if ((handle & D3DFVF_RESERVED0) || !decode_fvf(handle, &f)) {
-            warn_once(warned_shader_, "programmable vertex shaders");
-            return D3DERR_INVALIDCALL;
+        DWORD fvf = 0;
+        HRESULT hr = validate_vertex_shader(handle, &fvf);
+        if (FAILED(hr))
+            return hr;
+        if (recording_) {
+            scratch_.vertex_shader = handle;
+            scratch_.has_vertex_shader = true;
+            return D3D_OK;
         }
-        fvf_ = handle;
+        vs_handle_ = handle;
+        fvf_ = fvf;
         return D3D_OK;
     }
     HRESULT GetVertexShader(DWORD *h) override
     {
         if (!h)
             return D3DERR_INVALIDCALL;
-        *h = fvf_;
+        *h = vs_handle_;
+        return D3D_OK;
+    }
+    HRESULT CreateVertexShader(const DWORD *decl, const DWORD *func, DWORD *out_handle,
+                               DWORD usage) override
+    {
+        (void)usage;
+        if (!decl || !out_handle)
+            return D3DERR_INVALIDCALL;
+        if (func) {
+            warn_once(warned_shader_, "programmable vertex shaders");
+            return D3DERR_INVALIDCALL;
+        }
+        DWORD fvf;
+        HRESULT hr = decode_vertex_declaration(decl, &fvf);
+        if (FAILED(hr))
+            return hr;
+        DWORD handle = (next_vs_id_++ << 1) | 1;
+        decl_shaders_[handle] = fvf;
+        *out_handle = handle;
+        return D3D_OK;
+    }
+    HRESULT DeleteVertexShader(DWORD handle) override
+    {
+        if (!(handle & D3DFVF_RESERVED0))
+            return D3DERR_INVALIDCALL;
+        auto it = decl_shaders_.find(handle);
+        if (it == decl_shaders_.end())
+            return D3DERR_INVALIDCALL;
+        decl_shaders_.erase(it);
+        if (vs_handle_ == handle) {
+            vs_handle_ = 0;
+            fvf_ = 0;
+        }
+        return D3D_OK;
+    }
+    HRESULT SetVertexShaderConstant(DWORD reg, const void *data, DWORD count) override
+    {
+        if (!data || reg > 96 || count > 96 - reg)
+            return D3DERR_INVALIDCALL;
+        if (recording_) // recorded without mutating live state; ranges are not tracked
+            return D3D_OK;
+        memcpy(vs_consts_[reg], data, (size_t)count * sizeof(vs_consts_[0]));
+        return D3D_OK;
+    }
+    HRESULT GetVertexShaderConstant(DWORD reg, void *data, DWORD count) override
+    {
+        if (!data || reg > 96 || count > 96 - reg)
+            return D3DERR_INVALIDCALL;
+        memcpy(data, vs_consts_[reg], (size_t)count * sizeof(vs_consts_[0]));
         return D3D_OK;
     }
     HRESULT SetStreamSource(UINT n, IDirect3DVertexBuffer8 *vb, UINT stride) override
@@ -1186,6 +1544,24 @@ public:
             return D3DERR_INVALIDCALL;
         }
         VertexBuffer *buf = static_cast<VertexBuffer *>(vb);
+        if (recording_) {
+            if (scratch_.has_stream0) {
+                if (scratch_.stream0 != buf) {
+                    if (buf)
+                        buf->bind();
+                    if (scratch_.stream0)
+                        scratch_.stream0->unbind();
+                    scratch_.stream0 = buf;
+                }
+            } else {
+                if (buf)
+                    buf->bind();
+                scratch_.stream0 = buf;
+                scratch_.has_stream0 = true;
+            }
+            scratch_.stream0_stride = stride;
+            return D3D_OK;
+        }
         if (buf)
             buf->bind();
         if (stream_)
@@ -1207,6 +1583,24 @@ public:
     HRESULT SetIndices(IDirect3DIndexBuffer8 *ib, UINT base) override
     {
         IndexBuffer *buf = static_cast<IndexBuffer *>(ib);
+        if (recording_) {
+            if (scratch_.has_indices) {
+                if (scratch_.indices != buf) {
+                    if (buf)
+                        buf->bind();
+                    if (scratch_.indices)
+                        scratch_.indices->unbind();
+                    scratch_.indices = buf;
+                }
+            } else {
+                if (buf)
+                    buf->bind();
+                scratch_.indices = buf;
+                scratch_.has_indices = true;
+            }
+            scratch_.base_vertex_index = base;
+            return D3D_OK;
+        }
         if (buf)
             buf->bind();
         if (indices_)
@@ -1231,13 +1625,19 @@ public:
             warn_once(warned_pshader_, "pixel shaders");
             return D3DERR_INVALIDCALL;
         }
+        if (recording_) {
+            scratch_.pixel_shader = handle;
+            scratch_.has_pixel_shader = true;
+            return D3D_OK;
+        }
+        pixel_shader_ = handle;
         return D3D_OK;
     }
     HRESULT GetPixelShader(DWORD *h) override
     {
         if (!h)
             return D3DERR_INVALIDCALL;
-        *h = 0;
+        *h = pixel_shader_;
         return D3D_OK;
     }
 
@@ -1341,6 +1741,8 @@ private:
     D3DMATERIAL8 material_;
     std::vector<Light> lights_;
     DWORD fvf_ = 0;
+    DWORD vs_handle_ = 0;  // what GetVertexShader returns: an FVF, or a declaration handle
+    DWORD pixel_shader_ = 0;
     VertexBuffer *stream_ = nullptr;
     UINT stride_ = 0;
     IndexBuffer *indices_ = nullptr;
@@ -1355,6 +1757,57 @@ private:
     bool warned_shader_ = false, warned_streams_ = false, warned_pshader_ = false;
     bool warned_stage_ = false, warned_op_ = false, warned_textrans_ = false;
     bool warned_fog_ = false, warned_stencil_ = false;
+
+    // Declaration-only vertex shaders: handle (odd, bit 0 set) -> decoded FVF.
+    std::unordered_map<DWORD, DWORD> decl_shaders_;
+    DWORD next_vs_id_ = 1;
+    float vs_consts_[96][4] = {};
+
+    // State blocks: recording_/scratch_ hold an in-progress Begin/EndStateBlock
+    // recording; state_blocks_ holds every block created by CreateStateBlock or
+    // finalized by EndStateBlock, keyed by its token.
+    bool recording_ = false;
+    StateBlockData scratch_;
+    std::unordered_map<DWORD, StateBlockData> state_blocks_;
+    DWORD next_sb_token_ = 1;
+
+    void ensure_light_slot(DWORD i)
+    {
+        if (i >= lights_.size())
+            lights_.resize(i + 1, Light{ default_light(), false });
+    }
+    HRESULT validate_vertex_shader(DWORD handle, DWORD *out_fvf)
+    {
+        if (handle & D3DFVF_RESERVED0) {
+            auto it = decl_shaders_.find(handle);
+            if (it == decl_shaders_.end()) {
+                warn_once(warned_shader_, "programmable vertex shaders");
+                return D3DERR_INVALIDCALL;
+            }
+            *out_fvf = it->second;
+            return D3D_OK;
+        }
+        FvfInfo f;
+        if (!decode_fvf(handle, &f)) {
+            warn_once(warned_shader_, "programmable vertex shaders");
+            return D3DERR_INVALIDCALL;
+        }
+        *out_fvf = handle;
+        return D3D_OK;
+    }
+    static void unbind_state_block(StateBlockData &b)
+    {
+        for (int i = 0; i < kStages; i++)
+            if (b.has_texture[i] && b.textures[i])
+                b.textures[i]->unbind();
+        if (b.has_stream0 && b.stream0)
+            b.stream0->unbind();
+        if (b.has_indices && b.indices)
+            b.indices->unbind();
+    }
+    void capture_live(D3DSTATEBLOCKTYPE type, StateBlockData *b);
+    void apply_state_block(const StateBlockData &b);
+    void capture_state_block(StateBlockData *b);
 };
 
 // ---- Direct3D object -------------------------------------------------------------------
@@ -1535,6 +1988,14 @@ Device::Device(Direct3D *d3d, const D3DPRESENT_PARAMETERS &pp) : d3d_(d3d)
 
 Device::~Device()
 {
+    // Release every state block's held resource bindings first: a block may
+    // be the last thing keeping a texture, stream or index buffer bound.
+    for (auto &kv : state_blocks_)
+        unbind_state_block(kv.second);
+    state_blocks_.clear();
+    if (recording_)
+        unbind_state_block(scratch_);
+
     for (int i = 0; i < kStages; i++)
         if (textures_[i])
             textures_[i]->unbind();
@@ -1624,6 +2085,191 @@ void Device::reset_state(bool depth)
     vp_.MinZ = 0.0f;
     vp_.MaxZ = 1.0f;
     apply_viewport(0, 0, (LONG)virt_w_, (LONG)virt_h_, 0.0f, 1.0f);
+}
+
+// ---- State blocks -----------------------------------------------------------------------
+
+// Snapshots live state into *b for CreateStateBlock. D3DSBT_PIXELSTATE and
+// D3DSBT_VERTEXSTATE capture the render/texture-stage states listed in
+// kPixelRenderStates/kVertexRenderStates (see d3dshim/README.md); D3DSBT_ALL
+// captures both subsets plus every remaining render state and texture stage
+// state slot, so nothing is left out.
+void Device::capture_live(D3DSTATEBLOCKTYPE type, StateBlockData *b)
+{
+    bool all = type == D3DSBT_ALL;
+    bool pixel = all || type == D3DSBT_PIXELSTATE;
+    bool vertex = all || type == D3DSBT_VERTEXSTATE;
+
+    if (pixel) {
+        for (D3DRENDERSTATETYPE rs : kPixelRenderStates)
+            b->rs[(DWORD)rs] = rs_[rs];
+        for (int s = 0; s < kStages; s++)
+            for (int t = 0; t < 32; t++)
+                b->tss[{ (DWORD)s, (DWORD)t }] = tss_[s][t];
+        b->has_pixel_shader = true;
+        b->pixel_shader = pixel_shader_;
+        for (int s = 0; s < kStages; s++) {
+            b->has_texture[s] = true;
+            b->textures[s] = textures_[s];
+            if (textures_[s])
+                textures_[s]->bind();
+        }
+    }
+    if (vertex) {
+        for (D3DRENDERSTATETYPE rs : kVertexRenderStates)
+            b->rs[(DWORD)rs] = rs_[rs];
+        b->transforms[(DWORD)D3DTS_WORLD] = world_;
+        b->transforms[(DWORD)D3DTS_VIEW] = view_;
+        b->transforms[(DWORD)D3DTS_PROJECTION] = proj_;
+        for (int i = 0; i < 8; i++)
+            b->transforms[(DWORD)D3DTS_TEXTURE0 + i] = tex_[i];
+        b->has_material = true;
+        b->material = material_;
+        for (size_t i = 0; i < lights_.size(); i++) {
+            b->lights[(DWORD)i] = lights_[i].desc;
+            b->light_enable[(DWORD)i] = lights_[i].enabled;
+        }
+        b->has_viewport = true;
+        b->viewport = vp_;
+        b->has_vertex_shader = true;
+        b->vertex_shader = vs_handle_;
+        b->has_stream0 = true;
+        b->stream0 = stream_;
+        b->stream0_stride = stride_;
+        if (stream_)
+            stream_->bind();
+        b->has_indices = true;
+        b->indices = indices_;
+        b->base_vertex_index = base_vertex_;
+        if (indices_)
+            indices_->bind();
+    }
+    if (all) {
+        for (DWORD rs = 0; rs < 256; rs++)
+            b->rs[rs] = rs_[rs];
+        for (int s = 0; s < kStages; s++)
+            for (int t = 0; t < 32; t++)
+                b->tss[{ (DWORD)s, (DWORD)t }] = tss_[s][t];
+    }
+}
+
+// Applies every slot recorded in b to live device state. Resources bound by
+// the block get an extra live bind(); the block keeps its own for as long as
+// it exists.
+void Device::apply_state_block(const StateBlockData &b)
+{
+    for (auto &kv : b.rs)
+        rs_[kv.first] = kv.second;
+    for (auto &kv : b.tss)
+        tss_[kv.first.first][kv.first.second] = kv.second;
+    for (auto &kv : b.transforms) {
+        D3DMATRIX *dst = transform((D3DTRANSFORMSTATETYPE)kv.first);
+        if (dst)
+            *dst = kv.second;
+    }
+    if (b.has_viewport) {
+        vp_ = b.viewport;
+        apply_viewport((LONG)vp_.X, (LONG)vp_.Y, (LONG)vp_.Width, (LONG)vp_.Height, vp_.MinZ, vp_.MaxZ);
+    }
+    if (b.has_material)
+        material_ = b.material;
+    for (auto &kv : b.lights) {
+        ensure_light_slot(kv.first);
+        lights_[kv.first].desc = kv.second;
+    }
+    for (auto &kv : b.light_enable) {
+        ensure_light_slot(kv.first);
+        lights_[kv.first].enabled = kv.second;
+    }
+    if (b.has_vertex_shader) {
+        DWORD fvf;
+        // A handle captured by the block may since have been deleted by
+        // DeleteVertexShader; leave the live vertex shader alone rather than
+        // fail the whole Apply.
+        if (SUCCEEDED(validate_vertex_shader(b.vertex_shader, &fvf))) {
+            vs_handle_ = b.vertex_shader;
+            fvf_ = fvf;
+        }
+    }
+    if (b.has_pixel_shader)
+        pixel_shader_ = b.pixel_shader;
+    for (int s = 0; s < kStages; s++) {
+        if (!b.has_texture[s])
+            continue;
+        if (b.textures[s])
+            b.textures[s]->bind();
+        if (textures_[s])
+            textures_[s]->unbind();
+        textures_[s] = b.textures[s];
+    }
+    if (b.has_stream0) {
+        if (b.stream0)
+            b.stream0->bind();
+        if (stream_)
+            stream_->unbind();
+        stream_ = b.stream0;
+        stride_ = b.stream0_stride;
+    }
+    if (b.has_indices) {
+        if (b.indices)
+            b.indices->bind();
+        if (indices_)
+            indices_->unbind();
+        indices_ = b.indices;
+        base_vertex_ = b.base_vertex_index;
+    }
+}
+
+// Re-captures live state into every slot already present in *b (and no
+// others), for CaptureStateBlock.
+void Device::capture_state_block(StateBlockData *b)
+{
+    for (auto &kv : b->rs)
+        kv.second = rs_[kv.first];
+    for (auto &kv : b->tss)
+        kv.second = tss_[kv.first.first][kv.first.second];
+    for (auto &kv : b->transforms) {
+        D3DMATRIX *src = transform((D3DTRANSFORMSTATETYPE)kv.first);
+        if (src)
+            kv.second = *src;
+    }
+    if (b->has_viewport)
+        b->viewport = vp_;
+    if (b->has_material)
+        b->material = material_;
+    for (auto &kv : b->lights)
+        kv.second = kv.first < lights_.size() ? lights_[kv.first].desc : default_light();
+    for (auto &kv : b->light_enable)
+        kv.second = kv.first < lights_.size() && lights_[kv.first].enabled;
+    if (b->has_vertex_shader)
+        b->vertex_shader = vs_handle_;
+    if (b->has_pixel_shader)
+        b->pixel_shader = pixel_shader_;
+    for (int s = 0; s < kStages; s++) {
+        if (!b->has_texture[s])
+            continue;
+        if (textures_[s])
+            textures_[s]->bind();
+        if (b->textures[s])
+            b->textures[s]->unbind();
+        b->textures[s] = textures_[s];
+    }
+    if (b->has_stream0) {
+        if (stream_)
+            stream_->bind();
+        if (b->stream0)
+            b->stream0->unbind();
+        b->stream0 = stream_;
+        b->stream0_stride = stride_;
+    }
+    if (b->has_indices) {
+        if (indices_)
+            indices_->bind();
+        if (b->indices)
+            b->indices->unbind();
+        b->indices = indices_;
+        b->base_vertex_index = base_vertex_;
+    }
 }
 
 // ---- State translation ------------------------------------------------------------------

@@ -645,6 +645,343 @@ static void test_image_surface_and_copyrects(IDirect3DDevice8 *dev)
     CHECK(tex->Release() == 0);
 }
 
+// ---- State blocks -----------------------------------------------------------------------
+
+// BeginStateBlock/EndStateBlock record without touching live state;
+// ApplyStateBlock pushes the recorded values to live state, which switches
+// the rendered pixel output; DeleteStateBlock invalidates the token.
+static void test_state_block_record_and_apply(IDirect3DDevice8 *dev)
+{
+    DWORD token = 0, v = 0;
+    TLVertex quad[4];
+
+    dev->SetVertexShader(kTLFVF);
+    dev->SetRenderState(D3DRS_LIGHTING, FALSE);
+    dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+    dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TFACTOR);
+    dev->SetRenderState(D3DRS_TEXTUREFACTOR, D3DCOLOR_XRGB(255, 0, 0));
+    tl_quad(quad, 0, 0, 4, 4, D3DCOLOR_XRGB(0, 0, 0));
+    dev->Clear(0, NULL, D3DCLEAR_TARGET, 0, 1.0f, 0);
+    CHECK(dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, quad, sizeof(TLVertex)) == D3D_OK);
+    read_all();
+    CHECK(px_is(2, 2, 255, 0, 0)); // baseline: red
+
+    CHECK(dev->BeginStateBlock() == D3D_OK);
+    CHECK(dev->SetRenderState(D3DRS_TEXTUREFACTOR, D3DCOLOR_XRGB(0, 255, 0)) == D3D_OK);
+    CHECK(dev->EndStateBlock(&token) == D3D_OK);
+
+    // Recording did not touch live state.
+    CHECK(dev->GetRenderState(D3DRS_TEXTUREFACTOR, &v) == D3D_OK && v == (DWORD)D3DCOLOR_XRGB(255, 0, 0));
+    dev->Clear(0, NULL, D3DCLEAR_TARGET, 0, 1.0f, 0);
+    CHECK(dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, quad, sizeof(TLVertex)) == D3D_OK);
+    read_all();
+    CHECK(px_is(2, 2, 255, 0, 0)); // still red
+
+    CHECK(dev->ApplyStateBlock(token) == D3D_OK);
+    CHECK(dev->GetRenderState(D3DRS_TEXTUREFACTOR, &v) == D3D_OK && v == (DWORD)D3DCOLOR_XRGB(0, 255, 0));
+    dev->Clear(0, NULL, D3DCLEAR_TARGET, 0, 1.0f, 0);
+    CHECK(dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, quad, sizeof(TLVertex)) == D3D_OK);
+    read_all();
+    CHECK(px_is(2, 2, 0, 255, 0)); // now green
+
+    CHECK(dev->DeleteStateBlock(token) == D3D_OK);
+    CHECK(dev->ApplyStateBlock(token) == D3DERR_INVALIDCALL); // token invalidated
+
+    dev->SetRenderState(D3DRS_TEXTUREFACTOR, 0xFFFFFFFFu);
+    dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_DIFFUSE);
+}
+
+// CaptureStateBlock refreshes only the slots the block already holds; a
+// render state never touched by the block is left alone by both Capture and
+// Apply.
+static void test_state_block_capture(IDirect3DDevice8 *dev)
+{
+    DWORD token = 0, v = 0;
+
+    dev->SetRenderState(D3DRS_TEXTUREFACTOR, D3DCOLOR_XRGB(10, 10, 10));
+    dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_CCW);
+
+    CHECK(dev->BeginStateBlock() == D3D_OK);
+    CHECK(dev->SetRenderState(D3DRS_TEXTUREFACTOR, D3DCOLOR_XRGB(20, 20, 20)) == D3D_OK);
+    CHECK(dev->EndStateBlock(&token) == D3D_OK); // block holds TEXTUREFACTOR only
+
+    dev->SetRenderState(D3DRS_TEXTUREFACTOR, D3DCOLOR_XRGB(30, 30, 30));
+    dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_CW); // never part of the block
+
+    CHECK(dev->CaptureStateBlock(token) == D3D_OK); // block's TEXTUREFACTOR becomes (30,30,30)
+
+    dev->SetRenderState(D3DRS_TEXTUREFACTOR, D3DCOLOR_XRGB(40, 40, 40));
+    dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_CCW);
+
+    CHECK(dev->ApplyStateBlock(token) == D3D_OK);
+    CHECK(dev->GetRenderState(D3DRS_TEXTUREFACTOR, &v) == D3D_OK && v == (DWORD)D3DCOLOR_XRGB(30, 30, 30));
+    CHECK(dev->GetRenderState(D3DRS_CULLMODE, &v) == D3D_OK && v == (DWORD)D3DCULL_CCW); // untouched by Apply
+
+    CHECK(dev->DeleteStateBlock(token) == D3D_OK);
+    dev->SetRenderState(D3DRS_TEXTUREFACTOR, 0xFFFFFFFFu);
+    dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_CCW);
+}
+
+// CreateStateBlock(D3DSBT_PIXELSTATE/VERTEXSTATE/ALL) snapshot disjoint
+// subsets of live state (see d3dshim/README.md); each ApplyStateBlock only
+// ever touches its own subset.
+static void test_state_block_create_types(IDirect3DDevice8 *dev)
+{
+    DWORD pixel_tok = 0, vertex_tok = 0, all_tok = 0, v = 0;
+    DWORD base_tf = 0, base_colorop = 0, base_lighting = 0;
+    D3DMATRIX base_world, mutated, got;
+
+    CHECK(dev->GetRenderState(D3DRS_TEXTUREFACTOR, &base_tf) == D3D_OK);
+    CHECK(dev->GetTextureStageState(0, D3DTSS_COLOROP, &base_colorop) == D3D_OK);
+    CHECK(dev->GetRenderState(D3DRS_LIGHTING, &base_lighting) == D3D_OK);
+    CHECK(dev->GetTransform(D3DTS_WORLD, &base_world) == D3D_OK);
+
+    CHECK(dev->CreateStateBlock(D3DSBT_PIXELSTATE, &pixel_tok) == D3D_OK);
+    CHECK(dev->CreateStateBlock(D3DSBT_VERTEXSTATE, &vertex_tok) == D3D_OK);
+    CHECK(dev->CreateStateBlock(D3DSBT_ALL, &all_tok) == D3D_OK);
+
+    memset(&mutated, 0, sizeof(mutated));
+    mutated._11 = mutated._22 = mutated._33 = mutated._44 = 3.0f;
+
+    dev->SetRenderState(D3DRS_TEXTUREFACTOR, ~base_tf);
+    dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_ADD);
+    dev->SetRenderState(D3DRS_LIGHTING, !base_lighting);
+    dev->SetTransform(D3DTS_WORLD, &mutated);
+
+    // A PIXELSTATE block restores pixel fields only.
+    CHECK(dev->ApplyStateBlock(pixel_tok) == D3D_OK);
+    CHECK(dev->GetRenderState(D3DRS_TEXTUREFACTOR, &v) == D3D_OK && v == base_tf);
+    CHECK(dev->GetTextureStageState(0, D3DTSS_COLOROP, &v) == D3D_OK && v == base_colorop);
+    CHECK(dev->GetRenderState(D3DRS_LIGHTING, &v) == D3D_OK && v == (DWORD)!base_lighting); // untouched
+    CHECK(dev->GetTransform(D3DTS_WORLD, &got) == D3D_OK && got._11 == 3.0f);               // untouched
+
+    dev->SetRenderState(D3DRS_TEXTUREFACTOR, ~base_tf);
+    dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_ADD);
+
+    // A VERTEXSTATE block restores vertex fields only.
+    CHECK(dev->ApplyStateBlock(vertex_tok) == D3D_OK);
+    CHECK(dev->GetRenderState(D3DRS_LIGHTING, &v) == D3D_OK && v == base_lighting);
+    CHECK(dev->GetTransform(D3DTS_WORLD, &got) == D3D_OK && got._11 == base_world._11);
+    CHECK(dev->GetRenderState(D3DRS_TEXTUREFACTOR, &v) == D3D_OK && v == ~base_tf);               // untouched
+    CHECK(dev->GetTextureStageState(0, D3DTSS_COLOROP, &v) == D3D_OK && v == (DWORD)D3DTOP_ADD);  // untouched
+
+    dev->SetRenderState(D3DRS_TEXTUREFACTOR, ~base_tf);
+    dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_ADD);
+    dev->SetRenderState(D3DRS_LIGHTING, !base_lighting);
+    dev->SetTransform(D3DTS_WORLD, &mutated);
+
+    // An ALL block restores everything.
+    CHECK(dev->ApplyStateBlock(all_tok) == D3D_OK);
+    CHECK(dev->GetRenderState(D3DRS_TEXTUREFACTOR, &v) == D3D_OK && v == base_tf);
+    CHECK(dev->GetTextureStageState(0, D3DTSS_COLOROP, &v) == D3D_OK && v == base_colorop);
+    CHECK(dev->GetRenderState(D3DRS_LIGHTING, &v) == D3D_OK && v == base_lighting);
+    CHECK(dev->GetTransform(D3DTS_WORLD, &got) == D3D_OK && got._11 == base_world._11);
+
+    CHECK(dev->DeleteStateBlock(pixel_tok) == D3D_OK);
+    CHECK(dev->DeleteStateBlock(vertex_tok) == D3D_OK);
+    CHECK(dev->DeleteStateBlock(all_tok) == D3D_OK);
+    CHECK(dev->ApplyStateBlock(pixel_tok) == D3DERR_INVALIDCALL); // deleted
+}
+
+// A texture captured by a state block stays alive and renders correctly
+// after its public reference is released and the live binding is cleared;
+// DeleteStateBlock then frees the shim's own binding (checked under
+// ASan/LeakSanitizer: see the build-san instructions in the top-level
+// README).
+static void test_state_block_texture_lifetime(IDirect3DDevice8 *dev)
+{
+    IDirect3DTexture8 *tex = NULL;
+    D3DLOCKED_RECT lr;
+    DWORD token = 0;
+    TLVertex v[4];
+
+    CHECK(dev->CreateTexture(2, 2, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &tex) == D3D_OK);
+    if (!tex)
+        return;
+    CHECK(tex->LockRect(0, &lr, NULL, 0) == D3D_OK);
+    for (int i = 0; i < 4; i++)
+        ((uint32_t *)lr.pBits)[i] = 0xFF00FF00u; // ARGB green
+    CHECK(tex->UnlockRect(0) == D3D_OK);
+
+    dev->SetVertexShader(kTLFVF);
+    dev->SetTexture(0, tex);
+    dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+    dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+
+    CHECK(dev->CreateStateBlock(D3DSBT_PIXELSTATE, &token) == D3D_OK);
+
+    CHECK(tex->Release() == 0); // public ref gone; still bound live and by the block
+    dev->SetTexture(0, NULL);   // drop the live binding too
+
+    dev->Clear(0, NULL, D3DCLEAR_TARGET, D3DCOLOR_XRGB(0, 0, 255), 1.0f, 0);
+    tl_quad(v, 0, 0, 4, 4, D3DCOLOR_XRGB(255, 255, 255));
+    CHECK(dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, v, sizeof(TLVertex)) == D3D_OK);
+    read_all();
+    CHECK(px_is(2, 2, 255, 255, 255)); // no texture bound live: an unbound stage samples white
+
+    CHECK(dev->ApplyStateBlock(token) == D3D_OK); // rebinds the texture the block held
+    dev->Clear(0, NULL, D3DCLEAR_TARGET, D3DCOLOR_XRGB(0, 0, 255), 1.0f, 0);
+    CHECK(dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, v, sizeof(TLVertex)) == D3D_OK);
+    read_all();
+    CHECK(px_is(2, 2, 0, 255, 0)); // the texture renders again
+
+    dev->SetTexture(0, NULL);                      // drop Apply's live binding
+    CHECK(dev->DeleteStateBlock(token) == D3D_OK); // frees the block's own binding
+    dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_DIFFUSE);
+}
+
+static void test_state_block_errors(IDirect3DDevice8 *dev)
+{
+    DWORD token = 0, discard = 0;
+
+    CHECK(dev->CreateStateBlock((D3DSTATEBLOCKTYPE)0, &token) == D3DERR_INVALIDCALL);
+    CHECK(dev->CreateStateBlock(D3DSBT_ALL, NULL) == D3DERR_INVALIDCALL);
+
+    // Nested BeginStateBlock fails without aborting the original recording,
+    // and every other state-block call fails while recording too.
+    CHECK(dev->BeginStateBlock() == D3D_OK);
+    CHECK(dev->BeginStateBlock() == D3DERR_INVALIDCALL);
+    CHECK(dev->EndStateBlock(NULL) == D3DERR_INVALIDCALL);
+    CHECK(dev->CreateStateBlock(D3DSBT_ALL, &token) == D3DERR_INVALIDCALL);
+    CHECK(dev->ApplyStateBlock(1) == D3DERR_INVALIDCALL);
+    CHECK(dev->CaptureStateBlock(1) == D3DERR_INVALIDCALL);
+    CHECK(dev->DeleteStateBlock(1) == D3DERR_INVALIDCALL);
+    CHECK(dev->EndStateBlock(&discard) == D3D_OK); // still recording: the bad calls above did not abort it
+    CHECK(dev->DeleteStateBlock(discard) == D3D_OK);
+
+    CHECK(dev->EndStateBlock(&discard) == D3DERR_INVALIDCALL); // not recording
+
+    CHECK(dev->ApplyStateBlock(0) == D3DERR_INVALIDCALL); // token 0 is never issued
+    CHECK(dev->CaptureStateBlock(0) == D3DERR_INVALIDCALL);
+    CHECK(dev->DeleteStateBlock(0) == D3DERR_INVALIDCALL);
+    CHECK(dev->ApplyStateBlock(0xDEADBEEFu) == D3DERR_INVALIDCALL); // never issued
+}
+
+// ---- Declaration-only vertex shaders -----------------------------------------------------
+
+// A declaration-only vertex shader built from a stream-0 declaration decodes
+// to the same FVF a hand-written SetVertexShader(kTLFVF) would use;
+// GetVertexShader returns the declaration handle, not the FVF it decoded to.
+static void test_vertex_declaration_shader(IDirect3DDevice8 *dev)
+{
+    IDirect3DTexture8 *tex = NULL;
+    D3DLOCKED_RECT lr;
+    DWORD handle = 0, got = 0;
+    TLVertex v[4];
+    const DWORD decl[] = {
+        D3DVSD_STREAM(0),
+        D3DVSD_REG(D3DVSDE_POSITION, D3DVSDT_FLOAT4),
+        D3DVSD_REG(D3DVSDE_DIFFUSE, D3DVSDT_D3DCOLOR),
+        D3DVSD_REG(D3DVSDE_TEXCOORD0, D3DVSDT_FLOAT2),
+        D3DVSD_END(),
+    };
+
+    CHECK(dev->CreateVertexShader(decl, NULL, &handle, 0) == D3D_OK);
+    CHECK((handle & 1) == 1);
+
+    CHECK(dev->CreateTexture(2, 2, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &tex) == D3D_OK);
+    if (!tex)
+        return;
+    CHECK(tex->LockRect(0, &lr, NULL, 0) == D3D_OK);
+    for (int i = 0; i < 4; i++)
+        ((uint32_t *)lr.pBits)[i] = 0xFFFF0000u; // ARGB red
+    CHECK(tex->UnlockRect(0) == D3D_OK);
+
+    CHECK(dev->SetVertexShader(handle) == D3D_OK);
+    CHECK(dev->GetVertexShader(&got) == D3D_OK && got == handle);
+
+    dev->Clear(0, NULL, D3DCLEAR_TARGET, 0, 1.0f, 0);
+    dev->SetTexture(0, tex);
+    dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+    dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+    tl_quad(v, 0, 0, 4, 4, D3DCOLOR_XRGB(255, 255, 255));
+    CHECK(dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, v, sizeof(TLVertex)) == D3D_OK);
+    read_all();
+    CHECK(px_is(2, 2, 255, 0, 0)); // red texture rendered through the declaration shader
+
+    dev->SetTexture(0, NULL);
+    CHECK(tex->Release() == 0);
+    dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_DIFFUSE);
+    dev->SetVertexShader(kTLFVF);
+
+    CHECK(dev->DeleteVertexShader(handle) == D3D_OK);
+    CHECK(dev->SetVertexShader(handle) == D3DERR_INVALIDCALL); // deleted
+}
+
+static void test_vertex_declaration_errors(IDirect3DDevice8 *dev)
+{
+    DWORD handle = 0;
+    const DWORD bytecode[] = { 0x12345678u }; // dummy non-null pFunction
+    const DWORD bad_stream[] = {
+        D3DVSD_STREAM(1),
+        D3DVSD_REG(D3DVSDE_POSITION, D3DVSDT_FLOAT3),
+        D3DVSD_END(),
+    };
+    const DWORD bad_register[] = {
+        D3DVSD_STREAM(0),
+        D3DVSD_REG(2 /* unsupported register */, D3DVSDT_FLOAT4),
+        D3DVSD_END(),
+    };
+    // SKIP and CONST tokens are parsed (and the embedded CONST data safely
+    // skipped) without affecting the resulting FVF.
+    const DWORD skip_and_const[] = {
+        D3DVSD_STREAM(0),
+        D3DVSD_REG(D3DVSDE_POSITION, D3DVSDT_FLOAT3),
+        D3DVSD_SKIP(4),
+        D3DVSD_CONST(0, 1), 0, 0, 0, 0, // one embedded float4 constant
+        D3DVSD_REG(D3DVSDE_DIFFUSE, D3DVSDT_D3DCOLOR),
+        D3DVSD_END(),
+    };
+
+    CHECK(dev->CreateVertexShader(NULL, NULL, &handle, 0) == D3DERR_INVALIDCALL);
+    CHECK(dev->CreateVertexShader(bad_stream, NULL, NULL, 0) == D3DERR_INVALIDCALL);
+    CHECK(dev->CreateVertexShader(bad_stream, (const DWORD *)bytecode, &handle, 0) ==
+          D3DERR_INVALIDCALL);
+    CHECK(dev->CreateVertexShader(bad_stream, NULL, &handle, 0) == D3DERR_INVALIDCALL); // stream != 0
+    CHECK(dev->CreateVertexShader(bad_register, NULL, &handle, 0) == D3DERR_INVALIDCALL);
+
+    handle = 0;
+    CHECK(dev->CreateVertexShader(skip_and_const, NULL, &handle, 0) == D3D_OK);
+    CHECK((handle & 1) == 1);
+    CHECK(dev->DeleteVertexShader(handle) == D3D_OK);
+
+    CHECK(dev->DeleteVertexShader(kTLFVF) == D3DERR_INVALIDCALL);     // an FVF, not a declaration handle
+    CHECK(dev->DeleteVertexShader(handle) == D3DERR_INVALIDCALL);     // already deleted
+    CHECK(dev->DeleteVertexShader(0xFFFFFFFFu) == D3DERR_INVALIDCALL); // never allocated
+}
+
+// SetVertexShaderConstant/GetVertexShaderConstant: round trip, the 96
+// register bound (with overflow-safe checking), and recording leaving live
+// constants untouched.
+static void test_vertex_shader_constants(IDirect3DDevice8 *dev)
+{
+    const float data[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+    const float other[4] = { 9, 9, 9, 9 };
+    float out[8] = {};
+    DWORD token = 0;
+
+    CHECK(dev->SetVertexShaderConstant(10, data, 2) == D3D_OK);
+    CHECK(dev->GetVertexShaderConstant(10, out, 2) == D3D_OK);
+    CHECK(memcmp(out, data, sizeof(data)) == 0);
+
+    CHECK(dev->SetVertexShaderConstant(95, data, 1) == D3D_OK);             // last register: fits exactly
+    CHECK(dev->SetVertexShaderConstant(96, data, 1) == D3DERR_INVALIDCALL); // one past the end
+    CHECK(dev->SetVertexShaderConstant(96, data, 0) == D3D_OK);             // empty range at the boundary
+    CHECK(dev->SetVertexShaderConstant(0xFFFFFFFFu, data, 1) == D3DERR_INVALIDCALL); // no overflow
+    CHECK(dev->SetVertexShaderConstant(50, NULL, 1) == D3DERR_INVALIDCALL);
+    CHECK(dev->GetVertexShaderConstant(0xFFFFFFFFu, out, 1) == D3DERR_INVALIDCALL);
+    CHECK(dev->GetVertexShaderConstant(50, NULL, 1) == D3DERR_INVALIDCALL);
+
+    // Recording does not mutate live constants.
+    CHECK(dev->BeginStateBlock() == D3D_OK);
+    CHECK(dev->SetVertexShaderConstant(10, other, 1) == D3D_OK);
+    CHECK(dev->EndStateBlock(&token) == D3D_OK);
+    memset(out, 0, sizeof(out));
+    CHECK(dev->GetVertexShaderConstant(10, out, 2) == D3D_OK);
+    CHECK(memcmp(out, data, sizeof(data)) == 0); // unchanged
+    CHECK(dev->DeleteStateBlock(token) == D3D_OK);
+}
+
 // Never calling SetMaterial leaves an all-zero material, as in Direct3D:
 // lit geometry without vertex colours is black, while vertex colours still
 // drive diffuse through the default D3DRS_DIFFUSEMATERIALSOURCE = COLOR1.
@@ -838,6 +1175,14 @@ int main()
     test_scaled_world_lighting(dev);
     test_surface_texture_level(dev);
     test_image_surface_and_copyrects(dev);
+    test_state_block_record_and_apply(dev);
+    test_state_block_capture(dev);
+    test_state_block_create_types(dev);
+    test_state_block_texture_lifetime(dev);
+    test_state_block_errors(dev);
+    test_vertex_declaration_shader(dev);
+    test_vertex_declaration_errors(dev);
+    test_vertex_shader_constants(dev);
     dev->EndScene();
     CHECK(dev->Present(NULL, NULL, NULL, NULL) == D3D_OK);
 
