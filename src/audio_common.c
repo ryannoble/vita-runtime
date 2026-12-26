@@ -56,6 +56,21 @@ static voice *lookup(vr_voice id)
     return v->active && v->generation == gen ? v : NULL;
 }
 
+/* NaN fails every comparison: it gives volume 0 and pan 0 (centre). */
+static float clamp_volume(float volume)
+{
+    return volume > 0.0f ? (volume < 1.0f ? volume : 1.0f) : 0.0f;
+}
+
+static float clamp_pan(float pan)
+{
+    if (pan > 1.0f)
+        return 1.0f;
+    if (pan < -1.0f)
+        return -1.0f;
+    return pan >= -1.0f ? pan : 0.0f;
+}
+
 static void release(voice *v)
 {
     free(v->buf);
@@ -111,8 +126,8 @@ static vr_voice start_voice(vr_sound *sound, const vr_stream_desc *stream, const
         v->active = 1;
         v->paused = params->paused != 0;
         v->loop = stream && !ring ? 0 : params->loop != 0;
-        v->volume = params->volume;
-        v->pan = params->pan;
+        v->volume = clamp_volume(params->volume);
+        v->pan = clamp_pan(params->pan);
         v->pitch = params->pitch;
         v->pos = 0;
         id = (vr_voice)(i + 1) | ((vr_voice)v->generation << 8);
@@ -357,12 +372,12 @@ void vr_voice_set_paused(vr_voice id, int paused)
 
 void vr_voice_set_volume(vr_voice id, float volume)
 {
-    WITH_VOICE(id, v_->volume = volume);
+    WITH_VOICE(id, v_->volume = clamp_volume(volume));
 }
 
 void vr_voice_set_pan(vr_voice id, float pan)
 {
-    WITH_VOICE(id, v_->pan = pan < -1.0f ? -1.0f : (pan > 1.0f ? 1.0f : pan));
+    WITH_VOICE(id, v_->pan = clamp_pan(pan));
 }
 
 void vr_voice_set_pitch(vr_voice id, float pitch)
