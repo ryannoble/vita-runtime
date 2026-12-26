@@ -338,6 +338,29 @@ int vr_voice_is_playing(vr_voice id)
     return playing;
 }
 
+uint64_t vr_voice_get_position_frames(vr_voice id)
+{
+    uint64_t pos = 0;
+    WITH_VOICE(id, pos = v_->pos >> 32);
+    return pos;
+}
+
+vr_result vr_voice_set_position_frames(vr_voice id, uint64_t frame)
+{
+    vr_result r = VR_ERR_INVALID_ARG;
+    WITH_VOICE(id, {
+        if (!v_->sound)
+            r = VR_ERR_UNSUPPORTED;
+        else if (frame >= (uint64_t)v_->sound->frames || frame > (uint64_t)UINT32_MAX)
+            r = VR_ERR_INVALID_ARG;
+        else {
+            v_->pos = frame << 32;
+            r = VR_OK;
+        }
+    });
+    return r;
+}
+
 /* ---- Sounds -------------------------------------------------------------------------- */
 
 static vr_result sound_alloc(int channels, int rate, size_t frames, vr_sound **out)
