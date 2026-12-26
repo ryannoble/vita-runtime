@@ -16,6 +16,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md).
 | `vr_input` (pad, touch)       | headless or SDL2 gamepad | done; verified on hardware (buttons, sticks, front and rear touch) |
 | `vr_gfx` (3D, fixed-function) | software reference rasterizer; SDL2 window optional | vitaGL; verified on hardware (60 fps) |
 | `vr_audio` (mixer)            | software mixer; SDL2 device optional | sceAudioOut; verified on hardware |
+| `vr_audio_3d` (3D spatialization helper) | done | done |
 | Direct3D 8 shim (`d3dshim/`)  | done, on top of `vr_gfx` | verified on hardware (lighting, depth, culling, textures) |
 | Direct3D 9 shim               | planned         | planned      |
 | Shader translator (→ GXP)     | planned         | planned      |
