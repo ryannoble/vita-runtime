@@ -61,6 +61,7 @@ The scaling is a stretch. It does not preserve aspect ratio.
 | Vertex formats | FVF codes passed to `SetVertexShader`: `XYZ`, `XYZRHW`, `XYZB1`..`XYZB5` (weights skipped), normal, point size (skipped), diffuse, specular, up to 8 texture coordinate sets with 1, 2, 3 or 4 components |
 | Buffers | vertex and index buffers (`Lock`/`Unlock` with a CPU copy; `Unlock` uploads the locked range), stream 0 only |
 | Textures | 2D textures with mip chains, `LockRect`/`UnlockRect` per level, formats `A8R8G8B8`, `X8R8G8B8`, `R5G6B5`, `A1R5G5B5`, `X1R5G5B5`, `A4R4G4B4`, `L8`, `A8`, `A8L8`, `DXT1`..`DXT5` (DXT2 and DXT4 decode as DXT3 and DXT5) |
+| Surfaces | `IDirect3DSurface8`, `IDirect3DTexture8::GetSurfaceLevel`, `CreateImageSurface` (a CPU-only `D3DPOOL_SYSTEMMEM` surface in any texture-compatible format), `GetBackBuffer`, `GetRenderTarget`, `GetDepthStencilSurface` (descriptor-only: report a `D3DSURFACE_DESC` but cannot be locked), `CopyRects` between texture-level and image surfaces (same format, with 4x4 block-aligned rects for DXT formats). There is no offscreen `D3DUSAGE_RENDERTARGET`/`D3DUSAGE_DEPTHSTENCIL` texture and no `SetRenderTarget`: rendering always goes to the one real back buffer |
 | Transforms | world (index 0), view, projection, texture matrices are stored; `MultiplyTransform` |
 | Render states | `ZENABLE`, `ZWRITEENABLE`, `ZFUNC`, `ZBIAS`, alpha test (`ALPHATESTENABLE`, `ALPHAFUNC`, `ALPHAREF`), alpha blending (`SRCBLEND`, `DESTBLEND` including `BOTHSRCALPHA` and `BOTHINVSRCALPHA`, `BLENDOP`), `CULLMODE`, `COLORWRITEENABLE`, `SPECULARENABLE`, `TEXTUREFACTOR`, linear fog, plus the lighting states below |
 | Clear | colour and depth, with optional rectangles clipped to the viewport |
@@ -104,6 +105,12 @@ Counts follow Direct3D 8 (as checked by Wine's conformance tests):
 - `SetTexture`, `SetStreamSource` and `SetIndices` do not change a resource's
   count. A resource released while bound stays usable and is freed when it is
   unbound or the device is destroyed. `Get*` calls return an extra reference.
+- A surface from `GetSurfaceLevel` holds a reference on its owning texture
+  (not the device directly), so releasing the texture first is fine: the
+  surface, and the texture through it, stay alive until the surface is also
+  released. A surface from `CreateImageSurface`, `GetBackBuffer`,
+  `GetRenderTarget` or `GetDepthStencilSurface` holds a reference on the
+  device directly, like a texture or buffer.
 
 ## Not supported yet
 
@@ -122,8 +129,8 @@ silently ignored.
 | Texture transforms and generated coordinates | `TEXTURETRANSFORMFLAGS` and `TCI_*` coordinate generation are ignored; warns. Texture matrices are stored but not applied |
 | Exponential fog | `EXP` and `EXP2` warn; fog is off for that draw. Only linear fog works. Range-based fog and per-vertex fog are not used |
 | Stencil | stencil render states are stored; enabling stencil warns and has no effect. The stencil value in `Clear` is ignored |
-| Render targets and depth buffers | textures cannot be created with `D3DUSAGE_RENDERTARGET` or `D3DUSAGE_DEPTHSTENCIL`. There is no `SetRenderTarget`, `GetBackBuffer`, `CreateRenderTarget`, `CreateDepthStencilSurface` or `CopyRects` |
-| Texture kinds | no cube or volume textures, no surfaces, no palettised formats. `SetLOD` is a no-op and `GetLOD` returns 0 |
+| Render targets and depth buffers | textures cannot be created with `D3DUSAGE_RENDERTARGET` or `D3DUSAGE_DEPTHSTENCIL`, so there are no offscreen render targets or depth-stencil surfaces, and no `SetRenderTarget`, `CreateRenderTarget` or `CreateDepthStencilSurface`. `GetBackBuffer`, `GetRenderTarget` and `GetDepthStencilSurface` return a descriptor-only surface for the one real back buffer / depth buffer; it cannot be locked or used with `CopyRects` |
+| Texture kinds | no cube or volume textures, no palettised formats. `SetLOD` is a no-op and `GetLOD` returns 0 |
 | Vertex blending | weights in `XYZB1`..`XYZB5` are skipped, not applied. Only world matrix 0 is available |
 | Point sprites and point size | point lists draw, but `POINTSIZE*`, `POINTSCALE*` and `POINTSPRITEENABLE` are not applied |
 | Fill and shade modes | wireframe and point fill, and flat shading, are not applied (always solid, Gouraud) |

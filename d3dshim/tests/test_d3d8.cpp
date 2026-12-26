@@ -467,6 +467,184 @@ static void test_refcounts(IDirect3DDevice8 *dev)
     CHECK(refcount(dev) == base);
 }
 
+// Texture::GetSurfaceLevel: descriptor, pixel upload through LockRect/
+// UnlockRect, and reading the rendered result back.
+static void test_surface_texture_level(IDirect3DDevice8 *dev)
+{
+    IDirect3DTexture8 *tex = NULL;
+    IDirect3DSurface8 *surf = NULL, *bad = NULL;
+    D3DSURFACE_DESC desc;
+    D3DLOCKED_RECT lr;
+    TLVertex v[4];
+
+    CHECK(dev->CreateTexture(4, 4, 2, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &tex) == D3D_OK);
+    if (!tex)
+        return;
+
+    CHECK(tex->GetSurfaceLevel(2, &bad) == D3DERR_INVALIDCALL); // only levels 0, 1 exist
+    CHECK(tex->GetSurfaceLevel(0, NULL) == D3DERR_INVALIDCALL);
+
+    CHECK(tex->GetSurfaceLevel(0, &surf) == D3D_OK);
+    CHECK(surf != NULL);
+    CHECK(surf->GetDesc(&desc) == D3D_OK);
+    CHECK(desc.Width == 4 && desc.Height == 4 && desc.Format == D3DFMT_A8R8G8B8 &&
+          desc.Type == D3DRTYPE_SURFACE && desc.Pool == D3DPOOL_MANAGED && desc.Size == 64);
+
+    CHECK(surf->LockRect(&lr, NULL, 0) == D3D_OK && lr.Pitch == 16);
+    for (int y = 0; y < 4; y++) {
+        uint32_t *row = (uint32_t *)((uint8_t *)lr.pBits + (size_t)y * lr.Pitch);
+        for (int x = 0; x < 4; x++)
+            row[x] = 0xFF00FF00u; // ARGB green
+    }
+    CHECK(surf->UnlockRect() == D3D_OK);
+
+    dev->Clear(0, NULL, D3DCLEAR_TARGET, 0, 1.0f, 0);
+    dev->SetTexture(0, tex);
+    dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+    dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+    dev->SetVertexShader(kTLFVF);
+    tl_quad(v, 0, 0, 4, 4, D3DCOLOR_XRGB(255, 255, 255));
+    CHECK(dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, v, sizeof(TLVertex)) == D3D_OK);
+    read_all();
+    CHECK(px_is(2, 2, 0, 255, 0));
+    CHECK(px_is(6, 6, 0, 255, 0));
+    dev->SetTexture(0, NULL);
+    dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_DIFFUSE);
+
+    // Releasing the owning texture keeps the surface usable until it, too,
+    // is released (checked for leaks under LeakSanitizer/ASan).
+    CHECK(tex->Release() == 1); // still held by the surface
+    CHECK(surf->GetDesc(&desc) == D3D_OK && desc.Width == 4);
+    CHECK(surf->LockRect(&lr, NULL, 0) == D3D_OK);
+    *(uint32_t *)lr.pBits = 0xFFFF0000u;
+    CHECK(surf->UnlockRect() == D3D_OK);
+    CHECK(surf->Release() == 0); // frees the surface, the texture and the device ref
+}
+
+// Surface reference counting mirrors Direct3D 8: a texture-level surface
+// holds a reference on its owning texture (not the device directly), so the
+// device stays alive through that chain even after the texture itself is
+// released.
+static void test_surface_refcounts(IDirect3DDevice8 *dev)
+{
+    IDirect3DTexture8 *tex = NULL;
+    IDirect3DSurface8 *surf = NULL;
+    IDirect3DDevice8 *got = NULL;
+    D3DSURFACE_DESC desc;
+    D3DLOCKED_RECT lr;
+    unsigned long base = refcount(dev);
+
+    CHECK(dev->CreateTexture(2, 2, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &tex) == D3D_OK);
+    CHECK(refcount(dev) == base + 1);
+    CHECK(tex->GetSurfaceLevel(0, &surf) == D3D_OK);
+    CHECK(refcount(tex) == 2); // the surface holds a reference on the texture
+    CHECK(refcount(surf) == 1);
+    CHECK(refcount(dev) == base + 1); // unaffected: the surface goes through the texture
+
+    CHECK(surf->GetDevice(&got) == D3D_OK && got == dev);
+    CHECK(refcount(dev) == base + 2);
+    got->Release();
+
+    CHECK(tex->Release() == 1); // still held by the surface
+    CHECK(refcount(dev) == base + 1);
+
+    CHECK(surf->GetDesc(&desc) == D3D_OK && desc.Width == 2);
+    CHECK(surf->LockRect(&lr, NULL, 0) == D3D_OK);
+    *(uint32_t *)lr.pBits = 0xFFFFFFFFu;
+    CHECK(surf->UnlockRect() == D3D_OK);
+
+    CHECK(surf->Release() == 0); // frees the surface, the texture and the device ref
+    CHECK(refcount(dev) == base);
+}
+
+// CreateImageSurface (a CPU-only D3DPOOL_SYSTEMMEM surface) and CopyRects,
+// copying both a full surface and a sub-rect with an explicit destination
+// point into a texture mip level, verified by rendering it.
+static void test_image_surface_and_copyrects(IDirect3DDevice8 *dev)
+{
+    IDirect3DTexture8 *tex = NULL;
+    IDirect3DSurface8 *img = NULL, *mismatch = NULL, *level0 = NULL;
+    D3DSURFACE_DESC desc;
+    D3DLOCKED_RECT lr;
+    TLVertex v[4];
+    RECT src_rect, bad_rect;
+    POINT dst_pt;
+
+    CHECK(dev->CreateImageSurface(0, 4, D3DFMT_A8R8G8B8, &img) == D3DERR_INVALIDCALL);
+    CHECK(dev->CreateImageSurface(4, 4, D3DFMT_A8R8G8B8, NULL) == D3DERR_INVALIDCALL);
+    CHECK(dev->CreateImageSurface(4, 4, D3DFMT_P8, &img) == D3DERR_INVALIDCALL); // not mappable
+
+    CHECK(dev->CreateImageSurface(4, 4, D3DFMT_A8R8G8B8, &img) == D3D_OK);
+    CHECK(img != NULL);
+    CHECK(img->GetDesc(&desc) == D3D_OK);
+    CHECK(desc.Width == 4 && desc.Height == 4 && desc.Format == D3DFMT_A8R8G8B8 &&
+          desc.Pool == D3DPOOL_SYSTEMMEM && desc.Type == D3DRTYPE_SURFACE && desc.Usage == 0 &&
+          desc.Size == 64);
+
+    // Top-left 2x2 red, the rest blue.
+    CHECK(img->LockRect(&lr, NULL, 0) == D3D_OK);
+    for (int y = 0; y < 4; y++) {
+        uint32_t *row = (uint32_t *)((uint8_t *)lr.pBits + (size_t)y * lr.Pitch);
+        for (int x = 0; x < 4; x++)
+            row[x] = (x < 2 && y < 2) ? 0xFFFF0000u : 0xFF0000FFu;
+    }
+    CHECK(img->UnlockRect() == D3D_OK);
+
+    CHECK(dev->CreateTexture(4, 4, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &tex) == D3D_OK);
+    CHECK(tex->GetSurfaceLevel(0, &level0) == D3D_OK);
+
+    // Full-surface copy (pSourceRectsArray == NULL).
+    CHECK(dev->CopyRects(img, NULL, 0, level0, NULL) == D3D_OK);
+
+    dev->Clear(0, NULL, D3DCLEAR_TARGET, 0, 1.0f, 0);
+    dev->SetTexture(0, tex);
+    dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+    dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+    dev->SetVertexShader(kTLFVF);
+    tl_quad(v, 0, 0, 4, 4, D3DCOLOR_XRGB(255, 255, 255));
+    CHECK(dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, v, sizeof(TLVertex)) == D3D_OK);
+    read_all();
+    CHECK(px_is(0, 0, 255, 0, 0));  // texel (0,0): red
+    CHECK(px_is(7, 7, 0, 0, 255));  // texel (3,3): blue
+
+    // Sub-rect copy with an explicit destination point: move the 2x2 red
+    // block to (2,2).
+    src_rect.left = 0;
+    src_rect.top = 0;
+    src_rect.right = 2;
+    src_rect.bottom = 2;
+    dst_pt.x = 2;
+    dst_pt.y = 2;
+    CHECK(dev->CopyRects(img, &src_rect, 1, level0, &dst_pt) == D3D_OK);
+    dev->Clear(0, NULL, D3DCLEAR_TARGET, 0, 1.0f, 0);
+    CHECK(dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, v, sizeof(TLVertex)) == D3D_OK);
+    read_all();
+    CHECK(px_is(5, 5, 255, 0, 0)); // texel (2,2): now red too
+    CHECK(px_is(0, 0, 255, 0, 0)); // texel (0,0): still red
+    CHECK(px_is(7, 0, 0, 0, 255)); // texel (3,0): still blue
+    dev->SetTexture(0, NULL);
+    dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_DIFFUSE);
+
+    // Error paths.
+    CHECK(dev->CopyRects(NULL, NULL, 0, level0, NULL) == D3DERR_INVALIDCALL);
+    CHECK(dev->CopyRects(img, NULL, 0, NULL, NULL) == D3DERR_INVALIDCALL);
+    CHECK(dev->CopyRects(img, NULL, 1, level0, NULL) == D3DERR_INVALIDCALL); // cRects > 0, no rects
+
+    bad_rect.left = 0;
+    bad_rect.top = 0;
+    bad_rect.right = 5; // out of bounds: the source surface is 4x4
+    bad_rect.bottom = 5;
+    CHECK(dev->CopyRects(img, &bad_rect, 1, level0, NULL) == D3DERR_INVALIDCALL);
+
+    CHECK(dev->CreateImageSurface(4, 4, D3DFMT_R5G6B5, &mismatch) == D3D_OK);
+    CHECK(dev->CopyRects(mismatch, NULL, 0, level0, NULL) == D3DERR_INVALIDCALL); // format mismatch
+    CHECK(mismatch->Release() == 0);
+
+    CHECK(level0->Release() == 0);
+    CHECK(img->Release() == 0);
+    CHECK(tex->Release() == 0);
+}
+
 // Never calling SetMaterial leaves an all-zero material, as in Direct3D:
 // lit geometry without vertex colours is black, while vertex colours still
 // drive diffuse through the default D3DRS_DIFFUSEMATERIALSOURCE = COLOR1.
@@ -534,6 +712,71 @@ static void test_device_outlived(IDirect3D8 *d3d)
     CHECK(ib->Release() == 0); /* frees the device, which drops its binding */
 }
 
+// GetBackBuffer, GetRenderTarget and GetDepthStencilSurface return
+// descriptor-only surfaces: not lockable, and matching the device's virtual
+// back-buffer size and formats (see "Resolution scaling" in the README).
+static void test_backbuffer_and_depth_stencil(IDirect3D8 *d3d)
+{
+    D3DPRESENT_PARAMETERS pp;
+    IDirect3DDevice8 *dev = NULL;
+    IDirect3DSurface8 *bb = NULL, *rt = NULL, *ds = NULL;
+    D3DSURFACE_DESC desc;
+    D3DLOCKED_RECT lr;
+
+    memset(&pp, 0, sizeof(pp));
+    pp.BackBufferWidth = 16;
+    pp.BackBufferHeight = 8;
+    pp.BackBufferFormat = D3DFMT_X8R8G8B8;
+    pp.EnableAutoDepthStencil = TRUE;
+    pp.AutoDepthStencilFormat = D3DFMT_D16;
+    CHECK(d3d->CreateDevice(0, D3DDEVTYPE_HAL, NULL, 0, &pp, &dev) == D3D_OK);
+    if (!dev)
+        return;
+
+    CHECK(dev->GetBackBuffer(0, D3DBACKBUFFER_TYPE_MONO, &bb) == D3D_OK);
+    CHECK(bb != NULL);
+    CHECK(bb->GetDesc(&desc) == D3D_OK);
+    CHECK(desc.Width == 16 && desc.Height == 8 && desc.Format == D3DFMT_X8R8G8B8 &&
+          desc.Usage == D3DUSAGE_RENDERTARGET && desc.Pool == D3DPOOL_DEFAULT &&
+          desc.Type == D3DRTYPE_SURFACE);
+    CHECK(bb->LockRect(&lr, NULL, 0) == D3DERR_INVALIDCALL);
+    CHECK(bb->UnlockRect() == D3DERR_INVALIDCALL);
+    CHECK(bb->Release() == 0);
+
+    CHECK(dev->GetRenderTarget(&rt) == D3D_OK);
+    CHECK(rt != NULL);
+    CHECK(rt->GetDesc(&desc) == D3D_OK && desc.Width == 16 && desc.Height == 8 &&
+          desc.Usage == D3DUSAGE_RENDERTARGET);
+    CHECK(rt->Release() == 0);
+
+    CHECK(dev->GetDepthStencilSurface(&ds) == D3D_OK);
+    CHECK(ds != NULL);
+    CHECK(ds->GetDesc(&desc) == D3D_OK && desc.Width == 16 && desc.Height == 8 &&
+          desc.Format == D3DFMT_D16 && desc.Usage == D3DUSAGE_DEPTHSTENCIL &&
+          desc.Pool == D3DPOOL_DEFAULT);
+    CHECK(ds->LockRect(&lr, NULL, 0) == D3DERR_INVALIDCALL);
+    CHECK(ds->Release() == 0);
+
+    // Invalid index/type/null-pointer error paths.
+    CHECK(dev->GetBackBuffer(1, D3DBACKBUFFER_TYPE_MONO, &bb) == D3DERR_INVALIDCALL);
+    CHECK(dev->GetBackBuffer(0, D3DBACKBUFFER_TYPE_LEFT, &bb) == D3DERR_INVALIDCALL);
+    CHECK(dev->GetBackBuffer(0, D3DBACKBUFFER_TYPE_MONO, NULL) == D3DERR_INVALIDCALL);
+    CHECK(dev->GetRenderTarget(NULL) == D3DERR_INVALIDCALL);
+    CHECK(dev->GetDepthStencilSurface(NULL) == D3DERR_INVALIDCALL);
+
+    // Resetting without a depth-stencil buffer makes it unavailable.
+    memset(&pp, 0, sizeof(pp));
+    pp.BackBufferWidth = 16;
+    pp.BackBufferHeight = 8;
+    pp.BackBufferFormat = D3DFMT_X8R8G8B8;
+    pp.EnableAutoDepthStencil = FALSE;
+    CHECK(dev->Reset(&pp) == D3D_OK);
+    CHECK(dev->GetDepthStencilSurface(&ds) == D3DERR_NOTFOUND);
+    CHECK(ds == NULL);
+
+    CHECK(dev->Release() == 0);
+}
+
 static void test_state_and_transform(IDirect3DDevice8 *dev)
 {
     DWORD v = 0;
@@ -593,13 +836,17 @@ int main()
     test_lighting(dev);
     test_blend_weight_fvf(dev);
     test_scaled_world_lighting(dev);
+    test_surface_texture_level(dev);
+    test_image_surface_and_copyrects(dev);
     dev->EndScene();
     CHECK(dev->Present(NULL, NULL, NULL, NULL) == D3D_OK);
 
     test_refcounts(dev);
+    test_surface_refcounts(dev);
     CHECK(dev->Release() == 0);
     test_default_material(d3d);
     test_device_outlived(d3d);
+    test_backbuffer_and_depth_stencil(d3d);
     CHECK(d3d->Release() == 0);
     vr_gfx_shutdown();
     if (g_failures) {

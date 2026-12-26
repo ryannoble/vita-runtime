@@ -33,6 +33,7 @@ typedef void    *HWND;
 typedef void    *HMONITOR;
 typedef int64_t  LARGE_INTEGER;
 typedef struct { LONG left, top, right, bottom; } RECT;
+struct POINT { LONG x; LONG y; };
 typedef struct { void *unused; } RGNDATA;
 typedef struct { DWORD Data1; WORD Data2, Data3; BYTE Data4[8]; } GUID;
 typedef GUID IID;
@@ -61,6 +62,7 @@ typedef GUID IID;
 #define D3DERR_INVALIDCALL      MAKE_D3DHRESULT(2156)
 #define D3DERR_OUTOFVIDEOMEMORY MAKE_D3DHRESULT(380)
 #define D3DERR_DEVICELOST       MAKE_D3DHRESULT(2152)
+#define D3DERR_NOTFOUND         MAKE_D3DHRESULT(2150)
 
 typedef DWORD D3DCOLOR;
 #define D3DCOLOR_ARGB(a, r, g, b) \
@@ -486,6 +488,13 @@ typedef enum _D3DDEVTYPE {
     D3DDEVTYPE_FORCE_DWORD = 0xffffffff
 } D3DDEVTYPE;
 
+typedef enum _D3DBACKBUFFER_TYPE {
+    D3DBACKBUFFER_TYPE_MONO = 0,
+    D3DBACKBUFFER_TYPE_LEFT = 1,
+    D3DBACKBUFFER_TYPE_RIGHT = 2,
+    D3DBACKBUFFER_TYPE_FORCE_DWORD = 0x7fffffff
+} D3DBACKBUFFER_TYPE;
+
 typedef struct _D3DSURFACE_DESC {
     D3DFORMAT           Format;
     D3DRESOURCETYPE     Type;
@@ -875,10 +884,18 @@ struct IDirect3DBaseTexture8 : public IDirect3DResource8 {
     virtual DWORD GetLevelCount() = 0;
 };
 
+struct IDirect3DSurface8 : public IUnknown {
+    virtual HRESULT GetDevice(IDirect3DDevice8 **ppDevice) = 0;
+    virtual HRESULT GetDesc(D3DSURFACE_DESC *pDesc) = 0;
+    virtual HRESULT LockRect(D3DLOCKED_RECT *pLockedRect, const RECT *pRect, DWORD Flags) = 0;
+    virtual HRESULT UnlockRect() = 0;
+};
+
 struct IDirect3DTexture8 : public IDirect3DBaseTexture8 {
     virtual HRESULT GetLevelDesc(UINT Level, D3DSURFACE_DESC *pDesc) = 0;
     virtual HRESULT LockRect(UINT Level, D3DLOCKED_RECT *pLockedRect, const RECT *pRect, DWORD Flags) = 0;
     virtual HRESULT UnlockRect(UINT Level) = 0;
+    virtual HRESULT GetSurfaceLevel(UINT Level, IDirect3DSurface8 **ppSurfaceLevel) = 0;
 };
 
 struct IDirect3DVertexBuffer8 : public IDirect3DResource8 {
@@ -908,6 +925,15 @@ struct IDirect3DDevice8 : public IUnknown {
                                        IDirect3DVertexBuffer8 **ppVertexBuffer) = 0;
     virtual HRESULT CreateIndexBuffer(UINT Length, DWORD Usage, D3DFORMAT Format, D3DPOOL Pool,
                                       IDirect3DIndexBuffer8 **ppIndexBuffer) = 0;
+    virtual HRESULT CreateImageSurface(UINT Width, UINT Height, D3DFORMAT Format,
+                                       IDirect3DSurface8 **ppSurface) = 0;
+    virtual HRESULT GetBackBuffer(UINT BackBuffer, D3DBACKBUFFER_TYPE Type,
+                                  IDirect3DSurface8 **ppBackBuffer) = 0;
+    virtual HRESULT GetRenderTarget(IDirect3DSurface8 **ppRenderTarget) = 0;
+    virtual HRESULT GetDepthStencilSurface(IDirect3DSurface8 **ppZStencilSurface) = 0;
+    virtual HRESULT CopyRects(IDirect3DSurface8 *pSourceSurface, const RECT *pSourceRectsArray,
+                              UINT cRects, IDirect3DSurface8 *pDestinationSurface,
+                              const POINT *pDestPointsArray) = 0;
 
     virtual HRESULT BeginScene() = 0;
     virtual HRESULT EndScene() = 0;
@@ -985,6 +1011,7 @@ struct IDirect3D8 : public IUnknown {
 
 typedef IDirect3D8             *LPDIRECT3D8;
 typedef IDirect3DDevice8       *LPDIRECT3DDEVICE8;
+typedef IDirect3DSurface8      *LPDIRECT3DSURFACE8;
 typedef IDirect3DTexture8      *LPDIRECT3DTEXTURE8;
 typedef IDirect3DBaseTexture8  *LPDIRECT3DBASETEXTURE8;
 typedef IDirect3DVertexBuffer8 *LPDIRECT3DVERTEXBUFFER8;

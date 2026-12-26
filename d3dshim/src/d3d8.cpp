@@ -294,20 +294,18 @@ public:
         if (!lr || level >= levels_)
             return D3DERR_INVALIDCALL;
         int w = (int)dim(width_, level), h = (int)dim(height_, level);
-        std::vector<uint8_t> &s = shadow_[level];
-        if (s.empty())
-            s.resize(vr_format_level_bytes(vfmt_, w, h));
         size_t pitch = vr_format_row_bytes(vfmt_, w);
-        uint8_t *p = s.data();
+        uint8_t *p = level_data(level);
         if (rect) {
             if (rect->left < 0 || rect->top < 0 || rect->right > w || rect->bottom > h)
                 return D3DERR_INVALIDCALL;
-            if (vr_format_is_compressed(vfmt_))
-                p += (size_t)(rect->top / 4) * pitch + vr_format_row_bytes(vfmt_, rect->left) *
-                     (rect->left ? 1 : 0);
-            else
-                p += (size_t)rect->top * pitch + vr_format_row_bytes(vfmt_, (int)rect->left) *
-                     (rect->left ? 1 : 0);
+            if (vr_format_is_compressed(vfmt_)) {
+                if ((rect->left & 3) || (rect->top & 3))
+                    return D3DERR_INVALIDCALL;
+                p += (size_t)(rect->top / 4) * pitch + vr_format_row_bytes(vfmt_, rect->left);
+            } else {
+                p += (size_t)rect->top * pitch + vr_format_row_bytes(vfmt_, (int)rect->left);
+            }
         }
         lr->Pitch = (INT)pitch;
         lr->pBits = p;
@@ -322,7 +320,26 @@ public:
                    ? D3D_OK : D3DERR_INVALIDCALL;
     }
 
+    HRESULT GetSurfaceLevel(UINT Level, IDirect3DSurface8 **ppSurfaceLevel) override;
+
     vr_texture *handle() const { return tex_; }
+
+    // Internal accessors used by surfaces (TextureLevelSurface, CopyRects).
+    vr_format format() const { return vfmt_; }
+    UINT level_width(UINT level) const { return dim(width_, level); }
+    UINT level_height(UINT level) const { return dim(height_, level); }
+    // Ensures the level's shadow buffer is allocated and returns it; this is
+    // the same buffer LockRect/UnlockRect operate on, so writes made here
+    // (e.g. by CopyRects) are visible to a later LockRect and are pushed to
+    // vr_texture by level_upload.
+    uint8_t *level_data(UINT level)
+    {
+        std::vector<uint8_t> &s = shadow_[level];
+        if (s.empty())
+            s.resize(vr_format_level_bytes(vfmt_, (int)dim(width_, level), (int)dim(height_, level)));
+        return s.data();
+    }
+    void level_upload(UINT level) { vr_texture_update(tex_, (int)level, shadow_[level].data()); }
 
 private:
     static UINT dim(UINT v, UINT level)
@@ -339,6 +356,84 @@ private:
     D3DPOOL pool_ = D3DPOOL_DEFAULT;
     std::vector<std::vector<uint8_t>> shadow_;
 };
+
+// ---- Surfaces --------------------------------------------------------------------------
+
+// Surfaces are not resources (IDirect3DSurface8 derives directly from
+// IUnknown in Direct3D 8), so they get their own small refcount base rather
+// than Resource<Base>, which assumes an IDirect3DResource8-shaped interface.
+class SurfaceImpl : public IDirect3DSurface8 {
+public:
+    SurfaceImpl() : refs_(1) {}
+    HRESULT QueryInterface(REFIID, void **ppv) override
+    {
+        if (ppv)
+            *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    unsigned long AddRef() override { return ++refs_; }
+    unsigned long Release() override
+    {
+        unsigned long r = --refs_;
+        if (!r)
+            delete this;
+        return r;
+    }
+
+    // Internal: exposes the CPU-side pixel buffer backing this surface, for
+    // CopyRects. Returns false for surfaces with no CPU storage (the
+    // back-buffer and depth-stencil descriptors returned by GetBackBuffer,
+    // GetRenderTarget and GetDepthStencilSurface).
+    virtual bool cpu_info(vr_format *fmt, UINT *w, UINT *h, uint8_t **data, size_t *pitch) = 0;
+    // Pushes a CPU-side modification made by CopyRects to the GPU texture.
+    // A no-op unless overridden (texture-level surfaces only).
+    virtual void cpu_commit() {}
+
+protected:
+    unsigned long refs_;
+};
+
+// Returned by Texture::GetSurfaceLevel: a view onto one mip level that
+// delegates to its owning texture, which it keeps alive.
+class TextureLevelSurface final : public SurfaceImpl {
+public:
+    TextureLevelSurface(Texture *owner, UINT level) : owner_(owner), level_(level) { owner_->AddRef(); }
+    ~TextureLevelSurface() override { owner_->Release(); }
+
+    HRESULT GetDevice(IDirect3DDevice8 **ppDevice) override { return owner_->GetDevice(ppDevice); }
+    HRESULT GetDesc(D3DSURFACE_DESC *pDesc) override { return owner_->GetLevelDesc(level_, pDesc); }
+    HRESULT LockRect(D3DLOCKED_RECT *pLockedRect, const RECT *pRect, DWORD Flags) override
+    {
+        return owner_->LockRect(level_, pLockedRect, pRect, Flags);
+    }
+    HRESULT UnlockRect() override { return owner_->UnlockRect(level_); }
+
+    bool cpu_info(vr_format *fmt, UINT *w, UINT *h, uint8_t **data, size_t *pitch) override
+    {
+        *fmt = owner_->format();
+        *w = owner_->level_width(level_);
+        *h = owner_->level_height(level_);
+        *data = owner_->level_data(level_);
+        *pitch = vr_format_row_bytes(*fmt, (int)*w);
+        return true;
+    }
+    void cpu_commit() override { owner_->level_upload(level_); }
+
+private:
+    Texture *owner_;
+    UINT level_;
+};
+
+HRESULT Texture::GetSurfaceLevel(UINT Level, IDirect3DSurface8 **ppSurfaceLevel)
+{
+    if (!ppSurfaceLevel || Level >= levels_)
+        return D3DERR_INVALIDCALL;
+    TextureLevelSurface *s = new (std::nothrow) TextureLevelSurface(this, Level);
+    if (!s)
+        return E_OUTOFMEMORY;
+    *ppSurfaceLevel = s;
+    return D3D_OK;
+}
 
 // Vertex and index buffers keep a CPU copy: Lock hands it out, Unlock
 // uploads the locked range, and CPU lighting reads it.
@@ -441,6 +536,167 @@ public:
         return D3D_OK;
     }
 };
+
+// CPU-backed D3DPOOL_SYSTEMMEM surface returned by Device::CreateImageSurface.
+// GetDevice AddRefs the device, which needs Device to be complete, so it is
+// defined out of line below (alongside Resource<Base>::GetDevice).
+class ImageSurface final : public SurfaceImpl {
+public:
+    explicit ImageSurface(Device *dev) : device_(dev) { device_ref(dev, true); }
+    ~ImageSurface() override { device_ref(device_, false); }
+
+    void init(UINT w, UINT h, D3DFORMAT fmt, vr_format vfmt)
+    {
+        width_ = w;
+        height_ = h;
+        format_ = fmt;
+        vfmt_ = vfmt;
+        data_.assign(vr_format_level_bytes(vfmt_, (int)w, (int)h), 0);
+    }
+
+    HRESULT GetDevice(IDirect3DDevice8 **ppDevice) override;
+
+    HRESULT GetDesc(D3DSURFACE_DESC *d) override
+    {
+        if (!d)
+            return D3DERR_INVALIDCALL;
+        d->Format = format_;
+        d->Type = D3DRTYPE_SURFACE;
+        d->Usage = 0;
+        d->Pool = D3DPOOL_SYSTEMMEM;
+        d->Size = (UINT)data_.size();
+        d->MultiSampleType = D3DMULTISAMPLE_NONE;
+        d->Width = width_;
+        d->Height = height_;
+        return D3D_OK;
+    }
+
+    HRESULT LockRect(D3DLOCKED_RECT *lr, const RECT *rect, DWORD) override
+    {
+        if (!lr)
+            return D3DERR_INVALIDCALL;
+        size_t pitch = vr_format_row_bytes(vfmt_, (int)width_);
+        uint8_t *p = data_.data();
+        if (rect) {
+            if (rect->left < 0 || rect->top < 0 || rect->right > (LONG)width_ ||
+                rect->bottom > (LONG)height_)
+                return D3DERR_INVALIDCALL;
+            if (vr_format_is_compressed(vfmt_)) {
+                if ((rect->left & 3) || (rect->top & 3))
+                    return D3DERR_INVALIDCALL;
+                p += (size_t)(rect->top / 4) * pitch + vr_format_row_bytes(vfmt_, rect->left);
+            } else {
+                p += (size_t)rect->top * pitch + vr_format_row_bytes(vfmt_, (int)rect->left);
+            }
+        }
+        lr->Pitch = (INT)pitch;
+        lr->pBits = p;
+        return D3D_OK;
+    }
+    HRESULT UnlockRect() override { return D3D_OK; }
+
+    bool cpu_info(vr_format *fmt, UINT *w, UINT *h, uint8_t **data, size_t *pitch) override
+    {
+        *fmt = vfmt_;
+        *w = width_;
+        *h = height_;
+        *data = data_.data();
+        *pitch = vr_format_row_bytes(vfmt_, (int)width_);
+        return true;
+    }
+
+private:
+    Device *device_;
+    D3DFORMAT format_ = D3DFMT_UNKNOWN;
+    vr_format vfmt_ = VR_FMT_RGBA8;
+    UINT width_ = 0, height_ = 0;
+    std::vector<uint8_t> data_;
+};
+
+// Descriptor-only surface returned by GetBackBuffer, GetRenderTarget and
+// GetDepthStencilSurface: there is no real render target or depth buffer to
+// read back in this shim, so it reports a D3DSURFACE_DESC but is not
+// lockable.
+class DescriptorSurface final : public SurfaceImpl {
+public:
+    DescriptorSurface(Device *dev, D3DFORMAT fmt, DWORD usage, UINT w, UINT h)
+        : device_(dev), format_(fmt), usage_(usage), width_(w), height_(h)
+    {
+        device_ref(dev, true);
+    }
+    ~DescriptorSurface() override { device_ref(device_, false); }
+
+    HRESULT GetDevice(IDirect3DDevice8 **ppDevice) override;
+
+    HRESULT GetDesc(D3DSURFACE_DESC *d) override
+    {
+        if (!d)
+            return D3DERR_INVALIDCALL;
+        vr_format vfmt;
+        d->Format = format_;
+        d->Type = D3DRTYPE_SURFACE;
+        d->Usage = usage_;
+        d->Pool = D3DPOOL_DEFAULT;
+        d->Size = map_format(format_, &vfmt) ? (UINT)vr_format_level_bytes(vfmt, (int)width_, (int)height_)
+                                             : width_ * height_ * 4u;
+        d->MultiSampleType = D3DMULTISAMPLE_NONE;
+        d->Width = width_;
+        d->Height = height_;
+        return D3D_OK;
+    }
+    HRESULT LockRect(D3DLOCKED_RECT *, const RECT *, DWORD) override { return D3DERR_INVALIDCALL; }
+    HRESULT UnlockRect() override { return D3DERR_INVALIDCALL; }
+
+    bool cpu_info(vr_format *, UINT *, UINT *, uint8_t **, size_t *) override { return false; }
+
+private:
+    Device *device_;
+    D3DFORMAT format_;
+    DWORD usage_;
+    UINT width_, height_;
+};
+
+// Copies one rectangle for CopyRects. sdata/ddata point at the start of the
+// source/destination surfaces' pixel buffers (not already offset into rect),
+// whose dimensions are sw/sh and dw/dh with row pitches spitch/dpitch.
+HRESULT copy_rect(vr_format fmt, const uint8_t *sdata, size_t spitch, UINT sw, UINT sh, uint8_t *ddata,
+                  size_t dpitch, UINT dw, UINT dh, const RECT &r, const POINT &p)
+{
+    LONG rw = r.right - r.left, rh = r.bottom - r.top;
+    if (rw <= 0 || rh <= 0 || r.left < 0 || r.top < 0 || r.right > (LONG)sw || r.bottom > (LONG)sh)
+        return D3DERR_INVALIDCALL;
+    if (p.x < 0 || p.y < 0 || p.x + rw > (LONG)dw || p.y + rh > (LONG)dh)
+        return D3DERR_INVALIDCALL;
+
+    if (vr_format_is_compressed(fmt)) {
+        if ((r.left & 3) || (r.top & 3) || (rw & 3) || (rh & 3) || (p.x & 3) || (p.y & 3))
+            return D3DERR_INVALIDCALL;
+        size_t block = fmt == VR_FMT_DXT1 ? 8 : 16;
+        size_t row_bytes = (size_t)(rw / 4) * block;
+        size_t soff = (size_t)(r.top / 4) * spitch + (size_t)(r.left / 4) * block;
+        size_t doff = (size_t)(p.y / 4) * dpitch + (size_t)(p.x / 4) * block;
+        int rows = rh / 4;
+        const uint8_t *s = sdata + soff;
+        uint8_t *d = ddata + doff;
+        bool backward = sdata == ddata && doff > soff;
+        for (int i = 0; i < rows; i++) {
+            int row = backward ? rows - 1 - i : i;
+            memmove(d + (size_t)row * dpitch, s + (size_t)row * spitch, row_bytes);
+        }
+    } else {
+        size_t row_bytes = vr_format_row_bytes(fmt, (int)rw);
+        size_t soff = (size_t)r.top * spitch + vr_format_row_bytes(fmt, r.left);
+        size_t doff = (size_t)p.y * dpitch + vr_format_row_bytes(fmt, p.x);
+        const uint8_t *s = sdata + soff;
+        uint8_t *d = ddata + doff;
+        bool backward = sdata == ddata && doff > soff;
+        for (LONG i = 0; i < rh; i++) {
+            LONG row = backward ? rh - 1 - i : i;
+            memmove(d + (size_t)row * dpitch, s + (size_t)row * spitch, row_bytes);
+        }
+    }
+    return D3D_OK;
+}
 
 // ---- FVF decoding --------------------------------------------------------------------
 
@@ -546,6 +802,9 @@ public:
         if (!pp)
             return D3DERR_INVALIDCALL;
         set_virtual_size(pp->BackBufferWidth, pp->BackBufferHeight);
+        has_depth_stencil_ = pp->EnableAutoDepthStencil != 0;
+        backbuffer_fmt_ = pp->BackBufferFormat;
+        depth_stencil_fmt_ = pp->AutoDepthStencilFormat;
         reset_state(pp->EnableAutoDepthStencil != 0);
         return D3D_OK;
     }
@@ -603,6 +862,82 @@ public:
             return hr;
         }
         *out = b;
+        return D3D_OK;
+    }
+
+    HRESULT CreateImageSurface(UINT w, UINT h, D3DFORMAT fmt, IDirect3DSurface8 **out) override
+    {
+        vr_format vfmt;
+        if (!out || !w || !h || !map_format(fmt, &vfmt))
+            return D3DERR_INVALIDCALL;
+        ImageSurface *s = new (std::nothrow) ImageSurface(this);
+        if (!s)
+            return E_OUTOFMEMORY;
+        s->init(w, h, fmt, vfmt);
+        *out = s;
+        return D3D_OK;
+    }
+
+    HRESULT GetBackBuffer(UINT back_buffer, D3DBACKBUFFER_TYPE type, IDirect3DSurface8 **out) override
+    {
+        if (back_buffer != 0 || type != D3DBACKBUFFER_TYPE_MONO || !out)
+            return D3DERR_INVALIDCALL;
+        D3DFORMAT fmt = backbuffer_fmt_ == D3DFMT_UNKNOWN ? D3DFMT_X8R8G8B8 : backbuffer_fmt_;
+        DescriptorSurface *s =
+            new (std::nothrow) DescriptorSurface(this, fmt, D3DUSAGE_RENDERTARGET, virt_w_, virt_h_);
+        if (!s)
+            return E_OUTOFMEMORY;
+        *out = s;
+        return D3D_OK;
+    }
+
+    HRESULT GetRenderTarget(IDirect3DSurface8 **out) override
+    {
+        return GetBackBuffer(0, D3DBACKBUFFER_TYPE_MONO, out);
+    }
+
+    HRESULT GetDepthStencilSurface(IDirect3DSurface8 **out) override
+    {
+        if (!out)
+            return D3DERR_INVALIDCALL;
+        if (!has_depth_stencil_) {
+            *out = nullptr;
+            return D3DERR_NOTFOUND;
+        }
+        DescriptorSurface *s = new (std::nothrow)
+            DescriptorSurface(this, depth_stencil_fmt_, D3DUSAGE_DEPTHSTENCIL, virt_w_, virt_h_);
+        if (!s)
+            return E_OUTOFMEMORY;
+        *out = s;
+        return D3D_OK;
+    }
+
+    HRESULT CopyRects(IDirect3DSurface8 *src_surf, const RECT *src_rects, UINT n_rects,
+                      IDirect3DSurface8 *dst_surf, const POINT *dst_points) override
+    {
+        if (!src_surf || !dst_surf || (n_rects && !src_rects))
+            return D3DERR_INVALIDCALL;
+        // The shim creates every surface.
+        SurfaceImpl *src = static_cast<SurfaceImpl *>(src_surf);
+        SurfaceImpl *dst = static_cast<SurfaceImpl *>(dst_surf);
+        vr_format sfmt, dfmt;
+        UINT sw, sh, dw, dh;
+        uint8_t *sdata, *ddata;
+        size_t spitch, dpitch;
+        if (!src->cpu_info(&sfmt, &sw, &sh, &sdata, &spitch) ||
+            !dst->cpu_info(&dfmt, &dw, &dh, &ddata, &dpitch) || sfmt != dfmt)
+            return D3DERR_INVALIDCALL;
+
+        RECT full = { 0, 0, (LONG)sw, (LONG)sh };
+        UINT count = n_rects ? n_rects : 1;
+        for (UINT i = 0; i < count; i++) {
+            RECT r = n_rects ? src_rects[i] : full;
+            POINT p = dst_points ? dst_points[i] : POINT{ r.left, r.top };
+            HRESULT hr = copy_rect(sfmt, sdata, spitch, sw, sh, ddata, dpitch, dw, dh, r, p);
+            if (FAILED(hr))
+                return hr;
+        }
+        dst->cpu_commit();
         return D3D_OK;
     }
 
@@ -1012,6 +1347,9 @@ private:
     UINT base_vertex_ = 0;
     UINT virt_w_ = 0, virt_h_ = 0;
     float scale_x_ = 1.0f, scale_y_ = 1.0f;
+    bool has_depth_stencil_ = false;
+    D3DFORMAT backbuffer_fmt_ = D3DFMT_UNKNOWN;
+    D3DFORMAT depth_stencil_fmt_ = D3DFMT_UNKNOWN;
     std::vector<LitVertex> lit_;
     std::vector<uint32_t> remap_;
     bool warned_shader_ = false, warned_streams_ = false, warned_pshader_ = false;
@@ -1167,10 +1505,31 @@ HRESULT Resource<Base>::GetDevice(IDirect3DDevice8 **ppDevice)
     return D3D_OK;
 }
 
+HRESULT ImageSurface::GetDevice(IDirect3DDevice8 **ppDevice)
+{
+    if (!ppDevice)
+        return D3DERR_INVALIDCALL;
+    *ppDevice = static_cast<IDirect3DDevice8 *>(device_);
+    device_->AddRef();
+    return D3D_OK;
+}
+
+HRESULT DescriptorSurface::GetDevice(IDirect3DDevice8 **ppDevice)
+{
+    if (!ppDevice)
+        return D3DERR_INVALIDCALL;
+    *ppDevice = static_cast<IDirect3DDevice8 *>(device_);
+    device_->AddRef();
+    return D3D_OK;
+}
+
 Device::Device(Direct3D *d3d, const D3DPRESENT_PARAMETERS &pp) : d3d_(d3d)
 {
     d3d_->AddRef();
     set_virtual_size(pp.BackBufferWidth, pp.BackBufferHeight);
+    has_depth_stencil_ = pp.EnableAutoDepthStencil != 0;
+    backbuffer_fmt_ = pp.BackBufferFormat;
+    depth_stencil_fmt_ = pp.AutoDepthStencilFormat;
     reset_state(pp.EnableAutoDepthStencil != 0);
 }
 
