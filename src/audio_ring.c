@@ -262,25 +262,22 @@ vr_voice vr_audio_ring_voice(const vr_audio_ring *ring)
 
 size_t vr_audio_ring_get_play_cursor_frames(const vr_audio_ring *ring)
 {
-    size_t base, cap, cursor;
-    vr_voice v;
+    size_t cursor;
     uint64_t pos;
 
     if (!ring)
         return 0;
+    /* One lock for all of it: the mixer must not end the voice in between. */
     vr__audio_lock();
-    base = ring->base_cursor;
-    cap = ring->capacity_frames;
     cursor = ring->cursor;
-    v = ring->voice;
+    if (ring->voice) {
+        if (vr__audio_voice_position_locked(ring->voice, &pos))
+            cursor = (size_t)((ring->base_cursor + (size_t)pos) % ring->capacity_frames);
+        else
+            cursor = 0; /* a one-shot always ends exactly at the wrap point */
+    }
     vr__audio_unlock();
-
-    if (!v)
-        return cursor;
-    if (!vr_voice_is_playing(v))
-        return 0; /* a one-shot always ends exactly at the wrap point */
-    pos = vr_voice_get_position_frames(v);
-    return (size_t)((base + (size_t)pos) % cap);
+    return cursor;
 }
 
 vr_result vr_audio_ring_set_play_cursor_frames(vr_audio_ring *ring, size_t frame)

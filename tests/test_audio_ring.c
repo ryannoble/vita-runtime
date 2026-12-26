@@ -1,5 +1,6 @@
 /* vr_audio_ring: circular PCM push-streaming helper, using the host backend
  * without a device so playback only advances via vr_audio_render. */
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -466,6 +467,42 @@ static void test_write_at_cursor(void)
         }
 }
 
+static void *mix_until_done(void *arg)
+{
+    static int16_t out[64 * 2];
+    int i;
+
+    (void)arg;
+    for (i = 0; i < 2000; i++)
+        vr_audio_render(out, 64);
+    return NULL;
+}
+
+/* The cursor is read while another thread mixes. Build with
+ * -fsanitize=thread to check the accesses. */
+static void test_cursor_while_mixing(void)
+{
+    vr_audio_desc ad = { 48000, 8 };
+    vr_audio_ring_desc d = { 1, 48000, 1000 };
+    vr_audio_ring *ring = NULL;
+    vr_play_params p;
+    pthread_t mixer;
+    int i;
+
+    vr_audio_shutdown();
+    CHECK(vr_audio_init(&ad) == VR_OK);
+    CHECK(vr_audio_ring_create(&d, &ring) == VR_OK);
+    vr_play_params_default(&p);
+    p.loop = 1;
+    CHECK(vr_audio_ring_play(ring, &p) == VR_OK);
+    CHECK(pthread_create(&mixer, NULL, mix_until_done, NULL) == 0);
+    for (i = 0; i < 2000; i++)
+        CHECK(vr_audio_ring_get_play_cursor_frames(ring) < 1000);
+    CHECK(pthread_join(mixer, NULL) == 0);
+    CHECK(vr_audio_ring_get_play_cursor_frames(ring) == 2000 * 64 % 1000);
+    vr_audio_ring_destroy(ring);
+}
+
 static void test_voice_and_3d_apply(void)
 {
     vr_audio_desc ad = { 48000, 8 };
@@ -559,6 +596,7 @@ int main(void)
     test_pause_resume();
     test_live_refill();
     test_write_at_cursor();
+    test_cursor_while_mixing();
     test_voice_and_3d_apply();
     test_stop_and_destroy_while_playing();
 

@@ -18,6 +18,11 @@ void      vr__audio_unlock(void);
 /* Mixer: fills frames of interleaved stereo; the caller holds the lock. */
 void vr__audio_mix_locked(int16_t *out, size_t frames);
 
+/* Mixer: if the voice is active, stores its position in source frames and
+ * returns nonzero. The caller holds the lock, so the answer is consistent with
+ * anything else it reads under it. */
+int vr__audio_voice_position_locked(vr_voice voice, uint64_t *frames);
+
 /* Mixer: starts a stream voice that reads a caller-owned ring of interleaved
  * PCM directly, so a frame is read only when it is mixed (a vr_stream_fill
  * source is read ahead into a buffer). It plays from start_frame, wrapping if
